@@ -12,6 +12,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "klippy"))
 SPEC = importlib.util.spec_from_file_location(
     "k2_serial_485", ROOT / "klippy/extras/serial_485.py")
 transport = importlib.util.module_from_spec(SPEC)

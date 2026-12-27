@@ -12,6 +12,8 @@ import time
 from collections import deque
 from contextlib import contextmanager
 
+from extras.serial_485_recorder import Recorder
+
 
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
@@ -296,6 +298,9 @@ class Serial_485_Wrapper:
             "reader_errors": 0,
         }
 
+        self.recorder = Recorder(
+            self.printer, self._stats, self.serial_port, self.baud)
+
         for event, handler in (
                 ("klippy:connect", self._handle_connect),
                 ("klippy:disconnect", self._handle_disconnect),
@@ -325,6 +330,7 @@ class Serial_485_Wrapper:
     def _handle_connect(self):
         _klog("received klippy:connect")
         self._accept_requests = True
+        self.recorder.start()
         try:
             self._connect()
         except Exception:
@@ -333,6 +339,7 @@ class Serial_485_Wrapper:
                   level=logging.exception)
 
     def _handle_disconnect(self):
+        self.recorder.finish()
         self._disconnect("klippy:disconnect")
 
     def _handle_shutdown(self):
@@ -524,6 +531,7 @@ class Serial_485_Wrapper:
 
                 if data:
                     self._last_bus_activity = time.monotonic()
+                    self.recorder.rx(data)
                 self._stats["rx_bytes"] += len(data)
                 # Empty reads also advance incomplete-frame expiration.
                 self._feed_rx(data)
@@ -962,10 +970,12 @@ class Serial_485_Wrapper:
         serial_dev = self._serial
         if serial_dev is None:
             raise RuntimeError("serial485 transport is not connected")
+        started = time.monotonic()
         if serial_dev.write(wire_frame) != len(wire_frame):
             raise RuntimeError("serial485 incomplete frame write")
         serial_dev.flush()
         self._last_bus_activity = time.monotonic()
+        self.recorder.tx(wire_frame, started)
         self._stats["tx_frames"] += 1
         self._stats["tx_bytes"] += len(wire_frame)
 
