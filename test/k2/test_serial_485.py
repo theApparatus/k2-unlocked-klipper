@@ -142,22 +142,31 @@ class FramingTests(unittest.TestCase):
     def setUp(self):
         self.bus = transport.Serial_485_Wrapper(Config(Printer()))
 
-    def test_belt_request_waits_for_bus_silence(self):
+    def test_every_request_leaves_the_belt_units_a_gap(self):
         self.bus._last_bus_activity = 1.
         with mock.patch.object(transport.time, "monotonic",
-                               side_effect=[1., 1.01]):
+                               side_effect=[1., 1., 1.01]):
             with mock.patch.object(self.bus._stop_request_worker,
                                    "wait") as wait:
-                self.bus._wait_for_bus_idle(0x21)
+                self.bus._wait_for_bus_idle()
         wait.assert_called_once()
         self.assertAlmostEqual(
             wait.call_args.args[0], transport.BELT_BUS_IDLE)
 
-    def test_non_belt_request_skips_bus_silence(self):
-        self.bus._last_bus_activity = 1.
-        with mock.patch.object(self.bus._stop_request_worker, "wait") as wait:
-            self.bus._wait_for_bus_idle(0x81)
-        wait.assert_not_called()
+    def test_a_cable_that_is_never_idle_does_not_block_requests(self):
+        now = [1.]
+
+        def wait(seconds):
+            now[0] += seconds
+            self.bus._last_bus_activity = now[0]
+
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: now[0]):
+            with mock.patch.object(self.bus._stop_request_worker,
+                                   "wait", side_effect=wait):
+                self.bus._last_bus_activity = 1.
+                self.bus._wait_for_bus_idle()
+        self.assertLess(now[0], 1. + transport.BELT_BUS_WAIT + .001)
 
     def test_captured_motor_frames(self):
         for mode, captured in (

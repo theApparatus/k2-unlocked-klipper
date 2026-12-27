@@ -18,9 +18,9 @@ from extras.serial_485_recorder import Recorder
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
-BELT_ADDRS = (0x21, 0x22)
 # Belt MCUs delimit frames after 6 ms of bus silence.
 BELT_BUS_IDLE = 0.008
+BELT_BUS_WAIT = 0.04  # then send anyway: noise must not block a request
 
 
 def _klog(msg, *args, **kwargs):
@@ -909,7 +909,7 @@ class Serial_485_Wrapper:
         for attempt in range(1, pending.attempts + 1):
             with self._tx_lock:
                 self._ensure_connected()
-                self._wait_for_bus_idle(request["addr"])
+                self._wait_for_bus_idle()
                 self._clear_pending_frames()
                 try:
                     self._write_frame(request["wire"])
@@ -956,11 +956,16 @@ class Serial_485_Wrapper:
 
         pending.response = None
 
-    def _wait_for_bus_idle(self, addr):
-        if addr not in BELT_ADDRS:
-            return
+    def _wait_for_bus_idle(self):
+        """Leave the belt MCUs the silence that ends a frame, for any address.
+
+        They hear every frame on the cable and keep 32 bytes. More without
+        the silence overwrites their own state. They can then fill the cable
+        with replies until the power is cut.
+        """
+        deadline = time.monotonic() + BELT_BUS_WAIT
         while not self._stop_request_worker.is_set():
-            remaining = (self._last_bus_activity + BELT_BUS_IDLE
+            remaining = (min(self._last_bus_activity + BELT_BUS_IDLE, deadline)
                          - time.monotonic())
             if remaining <= 0.0:
                 return
