@@ -24,8 +24,10 @@ stall inputs with homing endstops. Board pin mappings require qualification.
 
 `mcu_temperature_sensors` selects managed axes to expose as temperature
 objects, or `none`. Optional `<axis>_<parameter>` settings request live RAM
-overrides. These are read back after application. The map contains parameter
-definitions and reference values, not a reference printer's calibration.
+overrides. These are read back after application. The Plus profile sets
+`protection_param_prt_track_err_time` to 0.1 s, as the original firmware does.
+The map contains parameter definitions and reference values, not a reference
+printer's calibration.
 Factory calibration IDs `0x09`, `0x0a` and `0x19` cannot be startup overrides.
 Profiles, macros and tuning values belong in `k2-unlocked-config`.
 
