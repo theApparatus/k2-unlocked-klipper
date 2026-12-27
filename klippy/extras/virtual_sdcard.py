@@ -505,6 +505,7 @@ class VirtualSD:
             return self._file_error()
         self._start_prefetch()
         gcode_mutex = self.gcode.get_mutex()
+        objects = self.printer.lookup_object("exclude_object", None)
         partial_input = ""
         lines = []
         newline_bytes = 1
@@ -551,7 +552,11 @@ class VirtualSD:
             self.next_file_position = next_file_position
             try:
                 self._observe_dispatch_line(line)
-                self.gcode.run_script(line)
+                if objects is not None and objects.next_transform is not None:
+                    # An object is skipped
+                    objects.run_print_line(line)
+                else:
+                    self.gcode.run_script(line)
             except PrintCancelled:
                 # Leave the file and print state to the queued CANCEL_PRINT
                 # command. Do not close the stream outside the G-code mutex.

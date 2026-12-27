@@ -144,6 +144,9 @@ The following information is available in the
 ]
 ```
 - `excluded_objects`: An array of strings listing the names of excluded objects.
+- `skipped_objects`: The excluded objects whose moves have already been left
+  out at least once. An object that is in `excluded_objects` but not here is
+  still waiting for its next turn.
 - `current_object`: The name of the object currently being printed.
 
 ## extruder_stepper

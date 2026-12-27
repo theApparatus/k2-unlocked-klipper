@@ -414,7 +414,9 @@ enabled (also see the [exclude object guide](Exclude_Object.md)):
 With no parameters, this will return a list of all currently excluded objects.
 
 When the `NAME` parameter is given, the named object will be excluded from
-printing.
+printing. Quote names that contain spaces. The command fails, and excludes
+nothing, if the print has no object with that name, if no file is printing, or
+if it is the last object that is not excluded yet. Cancel the print instead.
 
 When the `CURRENT` parameter is given, the current object will be excluded from
 printing.

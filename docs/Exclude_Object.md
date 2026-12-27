@@ -36,6 +36,11 @@ A typical workflow for printing a file might look like this:
 8. When printing finishes, the `[exclude_object]` status will continue to be
    available until another action resets it.
 
+Only the file's own `G0` to `G3`, `G10`, `G11` and `G92` lines are left out.
+Commands that the file calls inside an excluded object, such as a tool change or
+a pause, and commands from elsewhere still move the printer. They start from the
+toolhead's real position and return to it, not to the excluded object.
+
 ## The GCode File
 The specialized gcode processing needed to support excluding objects does not
 fit into Klipper's core design goals.  Therefore, this module requires that the
