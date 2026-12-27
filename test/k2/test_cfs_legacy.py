@@ -3,6 +3,7 @@
 import unittest
 from unittest import mock
 
+from extruder_follower import follow_extruder
 import test_cfs_pipeline as pipeline
 
 
@@ -64,6 +65,7 @@ class LegacyTests(unittest.TestCase):
         self.printer.objects['homing'] = None
         self.printer.objects['toolhead'] = mock.Mock()
         self.box.gcode.run_script_from_command = mock.Mock()
+        follow_extruder(self.printer.objects['toolhead'], self.box.gcode)
         self.bus = LegacyController()
         self.box.serial = self.bus
         self.box.drivers[1] = pipeline.protocol.BoxDriver(self.bus, 1)

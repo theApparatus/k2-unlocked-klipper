@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from extruder_follower import follow_extruder
 from extras.motion_limits import saved_motion
 from test_managed_homing import EventPrinter
 
@@ -52,6 +53,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         box.intermediate_release_dwell_ms = None
         box.retract_velocity = 3000.
         box.scrub_between_purge_chunks = True
+        follow_extruder(box.printer.lookup_object.return_value, box.gcode)
 
         box.flush_clean_snap(final_chunk=False)
         box.service_zone.service_move.assert_not_called()
@@ -382,6 +384,17 @@ class ServiceMotionTests(unittest.TestCase):
                 raise ValueError('original operation error')
         self.assertIn('restore service motion', self.printer.shutdown)
 
+    def test_service_extrusion_that_was_not_made_is_an_error(self):
+        from extras.motion_limits import service_extrude
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_position.side_effect = lambda: [0., 0., 0., 5.]
+        self.printer.gcode.run_script_from_command.side_effect = None
+        for distance in (20., -20.):
+            with self.assertRaisesRegex(
+                    self.printer.command_error, 'did not move %.1f' % distance):
+                service_extrude(
+                    self.printer, self.printer.gcode, distance, 600.)
+
     def test_service_extrusion_uses_native_limits_and_restores_flow(self):
         from types import SimpleNamespace
         from unittest import mock
@@ -417,6 +430,8 @@ class ServiceMotionTests(unittest.TestCase):
                 physical.append(delta)
 
             native.move_with_transform = move
+            self.printer.objects['toolhead'].get_position.side_effect = (
+                lambda: [0., 0., 0., sum(physical)])
             gcode = self.printer.gcode
 
             def script(text):

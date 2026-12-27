@@ -121,6 +121,8 @@ class Rig:
                         target['XY'.index(word[0])] = float(word[1:])
                 self.zone.last_position = self.position[:]
                 self.zone.move(target, speed)
+            elif command == 'G1' and words[0][0] == 'E':
+                self.position[3] += float(words[0][1:])
 
     def move(self, target, speed):
         if self.fail_after is not None and len(self.moves) >= self.fail_after:

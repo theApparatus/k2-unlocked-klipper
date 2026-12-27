@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from extruder_follower import follow_extruder
 from extras import box, box_gcode, box_protocol as protocol
 from extras.serial_485 import build_485_frame
 from gcode import CommandError, Coord, GCodeCommand, GCodeDispatch
@@ -702,6 +703,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.printer.objects['fan'] = SimpleNamespace(
             get_status=lambda time: {'speed': .2, 'rpm': 1000.},
             fan=SimpleNamespace(set_speed_from_command=mock.Mock()))
+        follow_extruder(toolhead, self.printer.gcode)
         command = mock.Mock()
         command.error = RuntimeError
         return command

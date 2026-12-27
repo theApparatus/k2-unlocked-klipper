@@ -37,7 +37,8 @@ from extras.box_change import (
 from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
 from extras.box_api import APIError, CFSAPI
 from extras.filament_catalog import FilamentCatalog
-from extras.motion_limits import saved_motion, set_service_motion
+from extras.motion_limits import (
+    checked_extrude, saved_motion, set_service_motion)
 from extras.nozzle_brush import NozzleBrush
 
 SLOTS_PER_BOX = box_protocol.SLOTS_PER_BOX
@@ -4823,10 +4824,8 @@ class Box:
                     "G4 P%d" % dwell
                 )
                 self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
-                self.gcode.run_script_from_command(
-                    "G1 E-%.1f F%.0f"
-                    % (SNAP_RETRACT_MM, self.retract_velocity)
-                )
+                checked_extrude(self.printer, self.gcode,
+                                -SNAP_RETRACT_MM, self.retract_velocity)
                 toolhead.wait_moves()
                 # Automatic shaking belongs only to the final purge chunk.
                 self.nozzle_clean(
@@ -5102,7 +5101,7 @@ class Box:
         if temperature <= 170:
             return False
         self.gcode.run_script_from_command("G92 E0")
-        self.gcode.run_script_from_command("G1 E%.4f F%.0f" % (distance, feed))
+        checked_extrude(self.printer, self.gcode, distance, feed)
         toolhead.wait_moves()
         return True
 
@@ -6879,9 +6878,8 @@ class Box:
                             if attempt == 0
                             else UNLOAD_RETRY_MM
                         )
-                        self.gcode.run_script_from_command(
-                            "G1 E-%.0f F%.0f" % (amount, self.retract_velocity)
-                        )
+                        checked_extrude(self.printer, self.gcode,
+                                        -amount, self.retract_velocity)
                         retract_toolhead.wait_moves()
                         self.check_operation_abort(fault_generation)
                         total += amount
@@ -6906,10 +6904,8 @@ class Box:
                                 break
                         previous_encoder = current
                     self.check_operation_abort(fault_generation)
-                    self.gcode.run_script_from_command(
-                        "G1 E-%.0f F%.0f"
-                        % (UNLOAD_RETRACT_MM, self.retract_velocity)
-                    )
+                    checked_extrude(self.printer, self.gcode,
+                                    -UNLOAD_RETRACT_MM, self.retract_velocity)
                     retract_toolhead.flush_step_generation()
                     self.gcode.run_script_from_command(
                         "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0"
@@ -7063,9 +7059,8 @@ class Box:
                     self.check_operation_abort(fault_generation)
                     self._buffer_retract(driver, "cut retract")
                     amount = min(15.0, remaining)
-                    self.gcode.run_script_from_command(
-                        "G1 E-%.4f F%.0f" % (amount, self.retract_velocity)
-                    )
+                    checked_extrude(self.printer, self.gcode,
+                                    -amount, self.retract_velocity)
                     self.printer.lookup_object("toolhead").wait_moves()
                     self.check_operation_abort(fault_generation)
                     remaining -= amount

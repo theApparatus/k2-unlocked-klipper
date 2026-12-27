@@ -22,6 +22,8 @@ _COORD_EPSILON = 1.0e-9
 # lands within 1e-9 of its target. Targets on a travel limit are stepped this
 # far inside it. Callers compare positions to 1e-6.
 _SERVICE_MARGIN = 1.0e-8
+# A service move that ends further than this from its target was not made (mm).
+_REACHED = 0.5
 
 
 def _fixed(value):
@@ -414,6 +416,12 @@ class ExtendedZoneTransform:
         finally:
             if relative:
                 self.gcode.run_script_from_command("G91")
+        for axis, wanted in enumerate((x, y)):
+            reached = toolhead.get_position()[axis]
+            if wanted is not None and abs(reached - wanted) > _REACHED:
+                raise self.printer.command_error(
+                    "The printhead stayed at %s%.1f instead of moving to "
+                    "%s%.1f" % ("XY"[axis], reached, "XY"[axis], wanted))
 
     def _inside_travel(self, axis, value):
         """Step a machine target that sits on a travel limit just inside it.

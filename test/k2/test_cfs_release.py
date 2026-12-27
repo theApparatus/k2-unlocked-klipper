@@ -7,6 +7,7 @@ import struct
 import unittest
 from unittest import mock
 
+from extruder_follower import follow_extruder
 import test_cfs_api as api
 import test_cfs_pipeline as pipeline
 from extras import box, box_protocol as protocol
@@ -124,6 +125,7 @@ class ReleaseTests(unittest.TestCase):
         self.sensor_clears_at = None
         self.printer.gcode.run_script_from_command = mock.Mock(
             side_effect=self.script)
+        follow_extruder(self.printer.objects["toolhead"], self.printer.gcode)
         # Homing and parking have their own tests.
         self.engine._enter_service = mock.Mock()
         self.box.move_to_wastebin = mock.Mock()

@@ -144,6 +144,20 @@ def load_config(config):
     return MotionLimits(config)
 
 
+def checked_extrude(printer, gcode, distance, feedrate):
+    """Queue one E move and make sure the extruder really got it.
+
+    The caller owns the E mode. The flow factor may scale the move.
+    """
+    toolhead = printer.lookup_object('toolhead')
+    before = toolhead.get_position()[3]
+    gcode.run_script_from_command('G1 E%.4f F%.1f' % (distance, feedrate))
+    moved = toolhead.get_position()[3] - before
+    if distance and moved / distance < .1:
+        raise printer.command_error(
+            'The extruder did not move %.1f mm as asked' % (distance,))
+
+
 def service_extrude(printer, gcode, distance, feedrate, check_abort=None):
     """Queue relative E moves within the active extruder's distance limit.
 
@@ -164,8 +178,7 @@ def service_extrude(printer, gcode, distance, feedrate, check_abort=None):
         if check_abort is not None:
             check_abort()
         amount = min(remaining, limit)
-        gcode.run_script_from_command(
-            'G1 E%.4f F%.1f' % (direction * amount, feedrate))
+        checked_extrude(printer, gcode, direction * amount, feedrate)
         remaining = round(remaining - amount, 4)
         if check_abort is not None:
             check_abort()
