@@ -100,7 +100,8 @@ slots as inlet readings arrive. `driver_ready` means enumeration and RFID
 initialization finished. `data_ready` describes the current sensor snapshot.
 Use `box.cfs_ready` to decide when to offer printing and filament operations.
 The `startup_phase` field reports `discovering`, `initializing`, `ready` or
-`error`. Show `startup_error` when present.
+`error`. Show `startup_error` when present. `cfs_manual_ready` is also true
+when only an old CFS error is left: Load and Unload may run, and clear it.
 
 A successful discovery with no controllers permits external spool use
 immediately. A connected controller can report idle before automatic

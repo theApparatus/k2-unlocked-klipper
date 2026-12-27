@@ -46,7 +46,7 @@ EXTERNAL_PROFILE_KEY = "external"
 # docs/box-status-api.md in the firmware repo). API_VERSION changes only on a
 # break clients must handle; API_REVISION on every additive schema change.
 API_VERSION = 1
-API_REVISION = 7
+API_REVISION = 8
 # A BOX_PRINT_MAP map is dropped if no print file loads within this time.
 NEXT_PRINT_MAP_TIMEOUT = 600.0
 SAFE_WIDGET_COMMANDS = frozenset((
@@ -1592,7 +1592,8 @@ class Box:
     def _unavailable_status(self):
         if not self.drivers_ready:
             return self._startup_status()
-        return dict(cfs_ready=False, startup_phase="error",
+        return dict(cfs_ready=False, cfs_manual_ready=False,
+                    startup_phase="error",
                     startup_error="Unable to read CFS status")
 
     def _empty_status(self):
@@ -2368,7 +2369,12 @@ class Box:
             phase = "initializing"
         else:
             phase = "ready"
-        return dict(cfs_ready=phase == "ready", startup_phase=phase,
+        # An old unit error holds back prints, but not the manual load or
+        # unload that clears it.
+        manual = phase == "ready" or bool(
+            self.drivers_ready and self._startup_unit_fault)
+        return dict(cfs_ready=phase == "ready", cfs_manual_ready=manual,
+                    startup_phase=phase,
                     startup_error=self._startup_error)
 
     def startup_blocker(self, manual=False):

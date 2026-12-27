@@ -44,6 +44,7 @@ class StartupTests(unittest.TestCase):
         self.sd._load_file.assert_not_called()
         self.sd._reset_file.assert_not_called()
         self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+        self.assertFalse(self.box.get_status(0.)['cfs_manual_ready'])
         self.enumerate_units(0)
         self.assertTrue(self.box.get_status(0.)['cfs_ready'])
         self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
@@ -111,6 +112,7 @@ class StartupTests(unittest.TestCase):
             status = self.sample(delay, fault=1)
         self.assertFalse(status['cfs_ready'])
         self.assertEqual(status['startup_phase'], 'error')
+        self.assertTrue(status['cfs_manual_ready'])
         # Load and Unload are what clear the error.
         self.box.api.require_manual_operation()
         with self.assertRaisesRegex(RuntimeError, 'unit 1'):
