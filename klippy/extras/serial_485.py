@@ -25,6 +25,22 @@ def _klog(msg, *args, **kwargs):
     kwargs.get("level", logging.info)("serial_485: " + msg, *args)
 
 
+# The cable is flooded once this many requests in a row go unanswered while
+# other bytes fill at least a quarter of the wire time.
+FLOODED_REQUESTS = 3
+FLOODED_BATCH = 0.02  # seconds of noise to parse at once
+FLOODED_LOG_INTERVAL = 30.
+LINE_FAULTS = {
+    "flooded": "The cable shared by the CFS and motors is full of noise, so "
+               "nothing on it can be read.",
+    "silent": "Nothing answers on the cable shared by the CFS and motors.",
+}
+LINE_FAULT_CHECK = ("Turn the printer off at its power switch, wait 10 "
+                    "seconds, then turn it on. That can clear it when a "
+                    "restart does not. If it returns, turn the printer off "
+                    "and check the CFS, motor and belt sensor cables.")
+
+
 class _Serial485Request:
     def __init__(
             self, req_id, request, timeout, attempts, completion,
@@ -77,16 +93,20 @@ class _Serial485Session:
             data, timeout, attempts, session=self.token)
 
 
+def _crc8_byte(crc):
+    for _ in range(8):
+        crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xFF
+    return crc
+
+
+CRC8_TABLE = bytes(_crc8_byte(byte) for byte in range(256))
+
+
 def crc8(data):
     # Matches Klipper's msgblock_485_crc8() helper.
     crc = 0
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 0x80:
-                crc = ((crc << 1) ^ 0x07) & 0xFF
-            else:
-                crc = (crc << 1) & 0xFF
+        crc = CRC8_TABLE[crc ^ byte]
     return crc
 
 
@@ -253,6 +273,11 @@ class Serial_485_Wrapper:
             self._ready_timer_handler)
         self._last_log_time = {}
         self._suppressed_counts = {}
+        # None, "flooded" or "silent". Any matching reply clears it.
+        self.line_fault = None
+        self.answers = 0
+        self._noisy_requests = 0
+        self._last_foreign = "none"
 
         self._stats = {
             "connects": 0,
@@ -284,6 +309,8 @@ class Serial_485_Wrapper:
               self.section_name, self.name, self.serial_port, self.baud)
     def _log_warning_ratelimited(self, key, msg, *args, interval=1.0):
         now = time.monotonic()
+        if self.line_fault is not None:
+            interval = max(interval, FLOODED_LOG_INTERVAL)
         last = self._last_log_time.get(key, 0.0)
         self._suppressed_counts[key] = self._suppressed_counts.get(key, 0) + 1
         if now - last >= interval:
@@ -500,6 +527,9 @@ class Serial_485_Wrapper:
                 self._stats["rx_bytes"] += len(data)
                 # Empty reads also advance incomplete-frame expiration.
                 self._feed_rx(data)
+                if self.line_fault == "flooded":
+                    # Nothing here is urgent: parse the noise in batches.
+                    self._stop_reader.wait(FLOODED_BATCH)
         finally:
             pass
 
@@ -539,8 +569,9 @@ class Serial_485_Wrapper:
     def _extract_one_frame(self):
         buf = self._rx_buffer
         while True:
-            while buf and buf[0] != PACK_HEAD:
-                del buf[0]
+            if buf and buf[0] != PACK_HEAD:
+                head = buf.find(PACK_HEAD)
+                del buf[:len(buf) if head < 0 else head]
                 self._rx_partial_since = None
             if not buf:
                 self._rx_partial_since = None
@@ -553,7 +584,7 @@ class Serial_485_Wrapper:
             if frame_len < PACK_LEN_MIN:
                 self._stats["rx_invalid_len"] += 1
                 self._log_warning_ratelimited(
-                    ("invalid_len", frame_len),
+                    "invalid_len",
                     "invalid frame len=%d", frame_len)
                 del buf[0]
                 self._rx_partial_since = None
@@ -568,7 +599,7 @@ class Serial_485_Wrapper:
             if not crc_ok:
                 self._stats["rx_invalid_crc"] += 1
                 self._log_warning_ratelimited(
-                    ("invalid_crc", expected_crc, actual_crc),
+                    "invalid_crc",
                     "crc mismatch expected=0x%02x actual=0x%02x",
                     expected_crc, actual_crc)
                 del buf[0]
@@ -616,9 +647,8 @@ class Serial_485_Wrapper:
             if count:
                 self._rx_frames.clear()
                 self._stats["rx_stale_dropped"] += count
-                _klog(
-                    "cleared %d stale queued frame(s)", count,
-                    level=logging.warning)
+                self._log_warning_ratelimited(
+                    "cleared", "cleared %d stale queued frame(s)", count)
 
     def _matches_response(self, request_addr, request_func, frame):
         if len(frame) < 6 or frame[0] != PACK_HEAD:
@@ -647,9 +677,10 @@ class Serial_485_Wrapper:
                             request_addr, request_func, frame):
                         return frame
                     self._stats["rx_unmatched"] += 1
+                    self._last_foreign = get_address_desc(frame[1])
                     self._log_warning_ratelimited(
-                        ("unmatched", request_addr, request_func,
-                         frame[1], frame[4]),
+                        ("unmatched", frame[1], frame[4])
+                        if self.line_fault is None else "unmatched",
                         "ignoring unmatched frame: "
                         "req=%s (0x%02X)/%s (0x%02X) "
                         "resp=%s (0x%02X)/%s (0x%02X)",
@@ -818,6 +849,31 @@ class Serial_485_Wrapper:
             self._blocked_cfs_masks -= {address}
             _klog("CFS %d sensor replies verified again", address)
 
+    def _note_exchange(self, answered, received, elapsed):
+        """Tell a flooded cable from a device that does not answer."""
+        noisy = not answered and received > elapsed * self.baud / 40.
+        self._noisy_requests = self._noisy_requests + 1 if noisy else 0
+        if answered:
+            self.answers += 1
+            fault = None
+        elif self._noisy_requests >= FLOODED_REQUESTS:
+            fault = "flooded"
+        elif self.line_fault == "flooded" and not noisy:
+            fault = "silent"  # The noise ended; nothing has answered yet.
+        else:
+            return
+        self.set_line_fault(fault, "%d bytes in the last %.2fs"
+                            % (received, elapsed))
+
+    def set_line_fault(self, fault, detail=""):
+        if fault == self.line_fault:
+            return
+        self.line_fault = fault
+        _klog("shared cable %s. %s last_unexpected_sender=%s %s",
+              fault or "readable again", detail, self._last_foreign,
+              " ".join("%s=%s" % item for item in self._stats.items()),
+              level=logging.warning)
+
     def _process_request(self, pending):
         if pending.control == "begin":
             with self._request_cond:
@@ -860,6 +916,7 @@ class Serial_485_Wrapper:
                     self._disconnect("send_error")
                     raise
 
+                sent, received = time.monotonic(), self._stats["rx_bytes"]
                 try:
                     response = self._wait_for_response(
                         addr, func, pending.timeout)
@@ -867,6 +924,10 @@ class Serial_485_Wrapper:
                     if sensor:
                         self._block_cfs_mask(addr)
                     raise
+                self._note_exchange(
+                    response is not None,
+                    self._stats["rx_bytes"] - received,
+                    time.monotonic() - sent)
                 if sensor and (response is None or (
                         response[3] == 0 and
                         (len(response) != 7 or response[5] & 0xf0))):
@@ -879,11 +940,11 @@ class Serial_485_Wrapper:
                     pending.response = response
                     return
 
-                _klog(
+                self._log_warning_ratelimited(
+                    ("timeout", addr, func),
                     "timeout waiting for response id=%d attempt=%d/%d "
                     "addr=0x%02x func=0x%02x",
-                    pending.req_id, attempt, pending.attempts,
-                    request["addr"], request["func"], level=logging.warning)
+                    pending.req_id, attempt, pending.attempts, addr, func)
 
         pending.response = None
 
@@ -958,6 +1019,7 @@ class Serial_485_Wrapper:
             "port": self.serial_port,
             "baud": self.baud,
             "connected": self._connected,
+            "line_fault": self.line_fault,
             "queued_frames": queued_frames,
             "queued_requests": queued_requests,
             "active_request_id": active_request_id,

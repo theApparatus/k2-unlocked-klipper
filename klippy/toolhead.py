@@ -198,6 +198,7 @@ PRIMING_CMD_TIME = 0.100
 
 # Main code to track events (and their timing) on the printer toolhead
 class ToolHead:
+    motion_guard = None  # raises while motion must be refused
     def __init__(self, config):
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -393,10 +394,14 @@ class ToolHead:
         last_move = self.lookahead.get_last()
         if last_move is not None:
             last_move.limit_next_junction_speed(speed)
+    def check_motion_allowed(self):
+        if self.motion_guard is not None:
+            self.motion_guard()
     def move(self, newpos, speed):
         move = Move(self, self.commanded_pos, newpos, speed)
         if not move.move_d:
             return
+        self.check_motion_allowed()
         if move.is_kinematic_move:
             self.kin.check_move(move)
         for e_index, ea in enumerate(self.extra_axes):
@@ -482,6 +487,7 @@ class ToolHead:
         newpos = newpos[:3] + self.commanded_pos[3:]
         move = Move(self, self.commanded_pos, newpos, speed)
         if move.move_d:
+            self.check_motion_allowed()
             self.kin.check_move(move)
         # Make sure stepper movement doesn't start before nominal start time
         kin_flush_delay = self.motion_queuing.get_kin_flush_delay()

@@ -2459,6 +2459,15 @@ class Serial485TransportAdapter:
     def is_configured(self) -> bool:
         return bool(self.serial485._status_fields()["connected"])
 
+    def line_fault(self):
+        return self.serial485._status_fields().get("line_fault")
+
+    def answers(self):
+        return self.serial485.answers
+
+    def set_line_fault(self, fault, detail):
+        self.serial485.set_line_fault(fault, detail)
+
     def send(
         self,
         packet: bytes,
@@ -3346,6 +3355,15 @@ PROTECTION_QUERY_DATA = 11
 STALL_EVENT_MIN_INTERVAL = 0.100
 FAULT_CLEANUP_RETRY_DELAY = 0.100
 PROTECTION_POLL_INTERVAL = 60.0
+# While the shared cable can't be read: how often and how long to try again.
+LINE_RETRY_INTERVAL = 5.0
+LINE_RETRY_LIMIT = 120
+LINE_CONFIRM_INTERVAL = 1.0
+LINE_CONFIRM_CHECKS = 2
+LINE_LONE_MOTOR_CHECKS = 3
+LINE_QUERY_TIMEOUT = 0.25
+# Longer than the CFS poll interval, so a working CFS is heard from.
+LINE_SILENT_TIME = 6.0
 CALIBRATION_STAGE_ENCODER = "encoder"
 CALIBRATION_STAGE_OFFSET = "offset"
 # Stage 1 completes only after firmware observes 0xC0 and returns 0x0C.
@@ -3384,6 +3402,8 @@ STARTUP_PROTOCOL_ERROR_RE = re.compile(
 
 
 class MotorControl(MotorControlDebugSurfaceMixin):
+    _line_hold = None  # see _start_line_hold
+
     def __init__(
         self, config, registry_path: str | Path = DEFAULT_REGISTRY_PATH
     ):
@@ -3505,6 +3525,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         )
         self.printer.register_event_handler(
             "serial_485:disconnect", self._handle_transport_disconnect
+        )
+        self.printer.register_event_handler(
+            "virtual_sdcard:before_start", self._require_readable_motors
         )
         self.stall_monitor.initialize()
 
@@ -4270,6 +4293,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _startup_discover_serial_targets(self):
         self._require_service_idle()
         self._invalidate_axes_homing(self.kinematic_axes, strict=True)
+        heard = self.transport.answers()
         start = time.monotonic()
         deadline = start + STARTUP_DISCOVERY_WINDOW
         result = {}
@@ -4310,6 +4334,14 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                   detail.get("faulted") if detail else None,
                   detail.get("stalled") if detail else None,
                   str(errors[key]) if key in errors else None)
+        if errors and not result:
+            # Every motor is missing, so this is not about one of them.
+            if self.transport.answers() != heard:
+                raise RuntimeError("No motor answers, but the CFS does. "
+                                   + serial_485.LINE_FAULT_CHECK)
+            if self.transport.line_fault() is None:
+                self.transport.set_line_fault("silent", "no motor found")
+            raise RuntimeError(self._line_fault_text())
         if errors:
             raise errors[min(errors)]
         faulted = sorted(
@@ -4700,6 +4732,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         )
 
     def _reset_startup_state(self, reset_retry_state: bool = True):
+        self._end_line_hold()
         self._startup_started = True
         self._startup_complete = False
         self.is_ready = False
@@ -4764,6 +4797,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._homing_move_depth = 0
         self.is_homing = False
         self._xy_direction_sample = None
+        self._end_line_hold()
         self.temp_sensors.stop()
         for timer in (
             self._startup_timer,
@@ -5216,6 +5250,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._xy_home_pass[axis] = pass_number
 
     def _handle_homing_move_begin(self, _hmove):
+        self._refuse_line_hold()
         if not self.is_ready or not self.motor_params_init:
             raise self.printer.command_error("Motor control is not ready")
         self._guard_xy_homing_move(_hmove)
@@ -5440,6 +5475,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
 
     def get_homing_fault_blocker(self):
         motor_ready = bool(self.is_ready and self.motor_params_init)
+        if self._line_hold is not None:
+            return self._line_hold_refusal()
         if self._startup_started and not self._startup_complete:
             return (
                 "Motor control is not ready for homing: startup still running"
@@ -5826,7 +5863,11 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def cmd_REQUIRE_EXTRUDER_CLEAR(self, gcmd):
         """Abort the running gcode block (typically the RESUME macro) if an
         extruder motor protection fault is currently latched. Attempts one
-        clear before giving up so a transient fault doesn't strand a resume."""
+        clear before giving up so a transient fault doesn't strand a resume.
+        First every motor must answer: a fault found here stops the printer."""
+        if self._line_hold is None and self.is_ready:
+            self._process_protection_poll(self.kinematic_axes)
+        self._refuse_line_hold()
         axis = EXTRUDER_AXES[0]
         try:
             detail = self.query_protection_status(
@@ -5989,6 +6030,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             **self._transport_ready_status(),
             "is_homing": self.is_homing,
             "motor_ready": self.is_ready and self.motor_params_init,
+            "line_hold": self._line_hold is not None,
             "last_fault": self.last_fault,
         }
 
@@ -6147,13 +6189,214 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             return eventtime + PROTECTION_POLL_INTERVAL
         if self._fault_cleanup_pending:
             return eventtime + PROTECTION_POLL_INTERVAL
+        if self._line_hold is not None:
+            return self._check_line_hold()
         self._process_protection_poll()
+        if self._line_hold is not None:
+            return self.reactor.monotonic() + LINE_RETRY_INTERVAL
         return eventtime + PROTECTION_POLL_INTERVAL
 
-    def _process_protection_poll(self):
+    # A cable fault while nothing moves. Nothing on the shared cable can be
+    # read, so none of them is known to be at fault. The closed-loop
+    # motors keep holding their position without the cable, and their stall
+    # signals have their own wires, so motion is refused instead of stopping
+    # the printer. One silent motor, silent motors beside a working CFS, a
+    # reported fault, a stall signal, or any motion still stops it.
+
+    def _line_fault_text(self):
+        fault = self.transport.line_fault() or "silent"
+        return "%s %s" % (serial_485.LINE_FAULTS[fault],
+                          serial_485.LINE_FAULT_CHECK)
+
+    @staticmethod
+    def _is_no_answer(exc):
+        return str(exc).startswith(("no response ", "empty response "))
+
+    def _resting_position(self):
+        """Where the toolhead stands, or None unless nothing is moving."""
+        signals = self.stall_monitor.read_all()
+        if (self._is_homing_context_active() or self.is_check_cut_pos_start
+                or any(signals.get(axis) for axis in KINEMATIC_AXES)):
+            return None
+        try:
+            toolhead = self.printer.lookup_object("toolhead")
+            print_time, estimated, empty = toolhead.check_busy(
+                self.reactor.monotonic())
+            if not empty or print_time > estimated:
+                return None
+            return list(toolhead.get_position())
+        except Exception:
+            _klog("toolhead state unavailable", level=logging.exception)
+            return None
+
+    def _query_line(self):
+        """Ask each motor on the shared cable once."""
+        answers, silent = {}, {}
+        # A CFS poll can hold the cable for a second. Go ahead of the queue.
+        with self.transport.priority():
+            for axis in self.kinematic_axes:
+                try:
+                    answers.update(self.query_protection_status(
+                        axes=(axis,), timeout=LINE_QUERY_TIMEOUT))
+                except Exception as exc:
+                    silent[axis] = exc
+        return answers, silent
+
+    def _start_line_hold(self, axis, exc, position):
+        """Hold still if the cable failed at rest; False to stop as usual."""
+        if (position is None or axis not in self.kinematic_axes
+                or not self._is_no_answer(exc)):
+            return False
+        heard = self.transport.answers()
+        _answers, silent = self._query_line()
+        deadline = self.reactor.monotonic() + LINE_SILENT_TIME
+        while (self.transport.line_fault() != "flooded"
+               and self.transport.answers() == heard
+               and self.reactor.monotonic() < deadline):
+            self.reactor.pause(self.reactor.monotonic() + .25)
+        if (self.transport.answers() != heard or self.printer.is_shutdown()
+                or not all(map(self._is_no_answer, silent.values()))
+                or self._resting_position() != position):
+            return False
+        if self._line_hold is not None:
+            return True
+        if self.transport.line_fault() is None:
+            self.transport.set_line_fault("silent", "no motor answers")
+        stats = self.printer.lookup_object("print_stats", None)
+        state = getattr(stats, "state", None)
+        self._line_hold = {"checks": 0, "good": 0, "lone": 0, "heard": heard,
+                           "parked": state != "printing"}
+        self.printer.lookup_object("toolhead").motion_guard = (
+            self._refuse_line_hold)
+        self.reactor.update_timer(
+            self._protection_poll_timer,
+            self.reactor.monotonic() + LINE_RETRY_INTERVAL)
+        _klog("line hold started position=%s fault=%s", position,
+              self.transport.line_fault(), level=logging.warning)
+        # Say this first: pausing can wait for the command under way.
+        self.gcode.respond_raw(
+            "!! %s %s Nothing moves until every motor answers. The printer "
+            "checks again for %d minutes. If that does not help: %s"
+            % ("Print paused." if state in ("printing", "paused")
+               else "Movement blocked.",
+               serial_485.LINE_FAULTS[self.transport.line_fault()
+                                      or "silent"],
+               LINE_RETRY_LIMIT * LINE_RETRY_INTERVAL / 60.,
+               ("Cancel the print. " if state in ("printing", "paused")
+                else "") + serial_485.LINE_FAULT_CHECK))
+        if state == "printing":
+            # Parking is refused. Skipping the retract lets PAUSE cool the
+            # nozzle to standby before it gets that far.
+            self.pause_resume.request_fault_pause("PAUSE SKIP_RETRACT_WIPE=1")
+        return True
+
+    def _end_line_hold(self):
+        if self._line_hold is None:
+            return
+        self._line_hold = None
+        self.printer.lookup_object("toolhead").motion_guard = None
+
+    def _line_hold_refusal(self):
+        return ("The motors can't be read yet, so nothing may move. "
+                + self._line_fault_text())
+
+    def _refuse_line_hold(self):
+        if self._line_hold is None:
+            return
+        if self._line_hold["checks"] >= LINE_RETRY_LIMIT:
+            self._line_hold["checks"] = 0
+            self.reactor.update_timer(
+                self._protection_poll_timer, self.reactor.NOW)
+        raise self.printer.command_error(self._line_hold_refusal())
+
+    def _require_readable_motors(self):
+        self._refuse_line_hold()
+        if self._startup_complete and not self.is_ready:
+            raise self.printer.command_error(
+                "The motors are not ready: %s" % self._startup_error)
+
+    def _check_line_hold(self):
+        """Try every motor again. Returns the next time to check."""
+        hold = self._line_hold
+        hold["checks"] += 1
+        answers, silent = self._query_line()
+        now = self.reactor.monotonic()
+        if self._line_hold is not hold or self.printer.is_shutdown():
+            return now + PROTECTION_POLL_INTERVAL
+        detail = {"source": "line_hold", "axes": answers}
+        if self._active_error_details(detail):
+            self._handle_active_fault(detail, now)
+            return now + PROTECTION_POLL_INTERVAL
+        flooded = self.transport.line_fault() == "flooded"
+        heard, hold["heard"] = hold["heard"], self.transport.answers()
+        # Others answer over a quiet cable: this is about the silent motors.
+        hold["lone"] = (hold["lone"] + 1 if silent and not flooded
+                        and hold["heard"] != heard else 0)
+        if hold["lone"] >= LINE_LONE_MOTOR_CHECKS:
+            axis = min(silent)
+            self._handle_unverified_axis_fault(axis, "line_hold", silent[axis])
+            return now + PROTECTION_POLL_INTERVAL
+        hold["good"] = 0 if silent or flooded else hold["good"] + 1
+        if hold["good"] >= LINE_CONFIRM_CHECKS:
+            if self._finish_line_hold(hold):
+                return now + PROTECTION_POLL_INTERVAL
+            hold["good"] = 0
+        if hold["good"]:
+            return now + LINE_CONFIRM_INTERVAL
+        if hold["checks"] >= LINE_RETRY_LIMIT:
+            _klog("line hold: checks stopped, no answer from %s", silent,
+                  level=logging.warning)
+            self.gcode.respond_raw(
+                "!! The motors still can't be read, so the printer stopped "
+                "checking. Cancel any print. %s"
+                % serial_485.LINE_FAULT_CHECK)
+            return self.reactor.NEVER
+        return now + LINE_RETRY_INTERVAL
+
+    def _finish_line_hold(self, hold):
+        # A motor that lost power meanwhile no longer drives, and its
+        # position is unknown.
+        enabled = self.printer.lookup_object("stepper_enable").get_status(
+            self.reactor.monotonic())["steppers"]
+        released = []
+        try:
+            for axis in self.kinematic_axes:
+                if enabled.get("stepper_" + axis):
+                    state = self.axes.target(axis).control_query(
+                        timeout=LINE_QUERY_TIMEOUT)
+                    if not (state["controller_enabled"]
+                            and state["driver_enabled"]):
+                        released.append(axis)
+        except Exception as exc:
+            _klog("line hold: driver check failed: %r", exc,
+                  level=logging.warning)
+            return False
+        if self._line_hold is not hold:
+            return True
+        if released:
+            self._invalidate_axes_homing(self.kinematic_axes)
+        self._end_line_hold()
+        _klog("line hold ended after %d checks, released=%s",
+              hold["checks"], released, level=logging.warning)
+        if released:
+            message = (
+                "The motors answer again, but motor %s switched off "
+                "meanwhile, so the position is lost. Cancel any print, then "
+                "home." % " and ".join(map(_motor_name, released)))
+        else:
+            message = ("Every motor answers again and reports no fault. The "
+                       "position was kept. A paused print can be resumed.")
+            if not hold["parked"]:
+                message += (" The head was not parked: lift the nozzle off "
+                            "the print first.")
+        self.gcode.respond_info(message)
+        return True
+
+    def _process_protection_poll(self, axes=None):
         try:
             axes_result = {}
-            for axis in self.managed_axes:
+            for axis in self.managed_axes if axes is None else axes:
+                position = self._resting_position()
                 try:
                     axes_result.update(
                         self.query_protection_status(
@@ -6168,6 +6411,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                         axis,
                         level=logging.exception,
                     )
+                    try:
+                        if self._start_line_hold(axis, exc, position):
+                            return
+                    except Exception:
+                        _klog("line hold failed", level=logging.exception)
+                        self._end_line_hold()
                     self._handle_unverified_axis_fault(
                         axis, "periodic_poll", exc)
                     if self.printer.is_shutdown():

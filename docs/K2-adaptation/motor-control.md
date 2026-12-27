@@ -56,6 +56,15 @@ faults stop the printer; extruder faults pause an active print and attempt a
 verified clear. Warning codes are reported separately from error codes.
 A shared-bus I/O failure clears readiness and requests printer shutdown.
 
+When nothing on the shared CFS and motor cable can be read and nothing is
+moving, the printer holds still instead of stopping: `line_hold` is true, a
+print is paused, and motion, homing and RESUME are refused until every motor
+answers twice without a fault. It checks every 5 seconds for 10 minutes, and
+again when RESUME is tried. One silent motor, silent motors beside a working
+CFS, a reported fault, a stall signal, or any motion still stops the printer.
+`serial_485` reports `line_fault` as `flooded` or `silent`, and `box` is then
+never ready.
+
 Fault messages start with what happened, then list at most three things to do,
 and end with the technical detail and raw codes. `ERROR_ADVICE` and
 `WARNING_ADVICE` in `motor_control.py` map every known bit to its advice. A bit

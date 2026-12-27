@@ -200,18 +200,85 @@ def observe(process, api, master, client):
     raise AssertionError("timed out waiting for CFS status transitions")
 
 
+def flooded(process, api, master, client):
+    """Start with one device repeating itself at full line rate."""
+    noise = build_485_frame(0x22, 0x00, bytes(4)) * 400
+    query = {"id": 1, "method": "objects/query",
+             "params": {"objects": {"box": None, "webhooks": ["state"],
+                                    "serial_485 serial485": None}}}
+    require(select.select([master], [], [], 60.)[0], "no CFS request")
+    os.set_blocking(master, False)
+    deadline = time.monotonic() + 60.
+    last = time.monotonic()
+    buffer = bytearray()
+    connected = pending = False
+    measured = None
+    while time.monotonic() < deadline:
+        require(process.poll() is None, "Klippy exited")
+        time.sleep(.005)
+        now = time.monotonic()
+        size, last = int((now - last) * 23040), now
+        try:
+            os.write(master, noise[:size])
+        except BlockingIOError:
+            pass
+        try:
+            os.read(master, 1024)
+        except BlockingIOError:
+            pass
+        if not connected and api.exists():
+            client.connect(str(api))
+            connected = True
+        if connected and not pending:
+            client.sendall(json.dumps(query).encode() + b"\x03")
+            pending = True
+        if not connected or not select.select([client], [], [], 0.)[0]:
+            continue
+        buffer.extend(client.recv(65536))
+        if 3 not in buffer:
+            continue
+        raw, _, buffer = buffer.partition(b"\x03")
+        pending = False
+        status = json.loads(raw)["result"]["status"]
+        box = status["box"]
+        if not box.get("driver_ready"):
+            continue
+        require(status["webhooks"]["state"] == "ready", status["webhooks"])
+        require(status["serial_485 serial485"]["line_fault"] == "flooded",
+                status["serial_485 serial485"])
+        require(not box["cfs_ready"] and not box["cfs_manual_ready"], box)
+        require("cable" in box["startup_error"], box["startup_error"])
+        if measured is None:
+            measured = now, process_seconds(process)
+        elif now - measured[0] >= 5.:
+            return (process_seconds(process) - measured[1]) / (
+                now - measured[0])
+    raise AssertionError("timed out waiting for the flooded cable")
+
+
+def process_seconds(process):
+    stat = Path("/proc/%d/stat" % process.pid).read_text().rpartition(")")[2]
+    return sum(map(int, stat.split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+
 def main(dictionary):
+    run(dictionary, observe)
+    print("PASS: four CFS units, short status, recovery and lane conflict")
+    print("PASS: flooded cable is named and not ready, %.0f%% CPU"
+          % (100. * run(dictionary, flooded)))
+
+
+def run(dictionary, check):
     master, slave = os.openpty()
     try:
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             with klippy(Path(tmp), dictionary, slave) as (process, api):
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(2.)
-                    observe(process, api, master, client)
+                    return check(process, api, master, client)
     finally:
         os.close(master)
         os.close(slave)
-    print("PASS: four CFS units, short status, recovery and lane conflict")
 
 
 if __name__ == "__main__":

@@ -135,6 +135,21 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(status['startup_phase'], 'error')
         self.assertIn('Controller address failed', status['startup_error'])
 
+    def test_unreadable_cable_is_never_ready(self):
+        # Discovery over a flooded cable finds no unit and reports no error.
+        self.enumerate_units(0)
+        self.box.serial = SimpleNamespace(line_fault="flooded")
+        status = self.box.get_status(0.)
+        self.assertFalse(status['cfs_ready'])
+        self.assertFalse(status['cfs_manual_ready'])
+        self.assertEqual(status['startup_phase'], 'error')
+        self.assertIn('cable', status['startup_error'])
+        self.assertIn('cable', self.box.startup_blocker(manual=True))
+        with self.assertRaisesRegex(RuntimeError, 'cable'):
+            self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
+        self.box.serial.line_fault = None
+        self.assertTrue(self.box.get_status(0.)['cfs_ready'])
+
     def test_single_unit_reconnect_requires_new_observations(self):
         self.enumerate_units(1)
         self.sample()

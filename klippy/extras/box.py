@@ -21,7 +21,7 @@ import urllib.request
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
-from extras import box_protocol
+from extras import box_protocol, serial_485
 from extras.box_protocol import BoxError
 from extras.box_addr import (
     ADDRESS_WEDGE_WARNING,
@@ -2360,7 +2360,18 @@ class Box:
         else:
             self._stable_since = (signature, previous[1], now)
 
+    def _line_error(self):
+        """Why nothing on the shared CFS and motor cable can be read."""
+        fault = serial_485.LINE_FAULTS.get(
+            getattr(self.serial, "line_fault", None))
+        return fault and "%s %s" % (fault, serial_485.LINE_FAULT_CHECK)
+
     def _startup_status(self):
+        line_error = self._line_error()
+        if line_error:
+            # Also when no unit was found: that says nothing about the CFS.
+            return dict(cfs_ready=False, cfs_manual_ready=False,
+                        startup_phase="error", startup_error=line_error)
         if not self.drivers_ready:
             phase = "discovering"
         elif self._startup_error:
@@ -2383,6 +2394,9 @@ class Box:
         A CFS keeps an error until its next command. With filament in its hub
         nothing else clears it, so a manual load or unload may go ahead.
         """
+        line_error = self._line_error()
+        if line_error:
+            return line_error
         if manual and self.drivers_ready and self._startup_unit_fault:
             return None
         if not self._startup_status()["cfs_ready"]:
