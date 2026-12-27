@@ -15,7 +15,7 @@ import logging
 import math
 import struct
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from extras.serial_485 import build_485_body, check_485_frame_crc
 
@@ -38,6 +38,7 @@ CMD_SLOT_MASK = 0x08
 CMD_BOX_STATE = 0x0A
 CMD_RFID_CONTROL = 0x0D
 CMD_ENCODER = 0x0E
+CMD_VERSION_SN = 0x14
 CMD_LOAD = 0x10
 CMD_UNLOAD = 0x11
 
@@ -73,6 +74,8 @@ STATUS_SLOT_EVENT = 0x30
 STATUS_RUNOUT = 0x50
 STATUS_BUFFER_REFILL_STALLED = 0x51
 STATUS_BUFFER_REFILL_NO_MOTION = 0x52
+
+LEGACY_STATE_READS = 5
 
 BOX_STATE_IDLE = 0
 BOX_STATE_PRELOAD = 1
@@ -273,6 +276,8 @@ STATUS_TEXT = {
         (
             "The filament stopped moving on its way to the printhead. Check"
             " for a tight bend or snag in the PTFE tube where the tip stopped."
+            " Also check the filament's tip: a rough or squashed cut can catch"
+            " in the tube."
         ),
     ),
     STATUS_BUFFER_NOT_FULL: (
@@ -294,6 +299,8 @@ STATUS_TEXT = {
         (
             "The box pulled back, but the hub still detects filament. Check"
             " for a jam or a broken piece at the hub."
+            " Also check the cutter: a dull or dirty blade can leave a tip that"
+            " catches."
         ),
     ),
     STATUS_UNLOAD_NO_FILAMENT: (
@@ -320,6 +327,8 @@ STATUS_TEXT = {
         (
             "The CFS pulled filament back for 40 seconds, but it never cleared"
             " the hub. Check for a snag or a broken piece at the hub."
+            " Also check the cutter: a dull or dirty blade can leave a tip that"
+            " catches."
         ),
     ),
     STATUS_RUNOUT: (
@@ -409,6 +418,14 @@ def _klog(msg, *args, level=logging.info):
 
 class ProtocolError(ValueError):
     """The peer response violates its firmware wire contract."""
+
+
+class LegacySettling(ProtocolError):
+    """A normal legacy response still shows a transition after a pull."""
+
+
+class UnsupportedBoxStatus(ProtocolError):
+    """A valid normal status frame without the two lane masks."""
 
 
 @dataclass(frozen=True)
@@ -631,8 +648,21 @@ def decode_unload_reply(frame, address, phase):
     )
 
 
-def decode_box_state(frame, address):
+def short_box_state(frame, address):
+    """The four-byte normal status of older firmware, or None."""
     reply = decode_reply(frame, address, CMD_BOX_STATE)
+    if (len(reply.payload) == 4 and reply.status != STATUS_SLOT_EVENT
+            and reply.status not in WIRE_ERROR_STATUSES):
+        return reply
+    return None
+
+
+def decode_box_state(frame, address, lanes=None):
+    reply = decode_reply(frame, address, CMD_BOX_STATE)
+    if lanes is not None and short_box_state(frame, address) is not None:
+        # The first four bytes match newer firmware. Only the lane mask is
+        # used from the two that follow, and it was read separately.
+        reply = replace(reply, payload=reply.payload + bytes((lanes, 0)))
     empty = (None, None, None, None)
     if reply.status in WIRE_ERROR_STATUSES:
         if reply.payload:
@@ -648,6 +678,11 @@ def decode_box_state(frame, address):
             )
         values = empty
         events = tuple(reply.payload)
+    elif reply.status == STATUS_OK and len(reply.payload) == 4:
+        # A four-byte normal status is distinct from a slot event. Its
+        # missing downstream mask cannot establish an empty filament path.
+        raise UnsupportedBoxStatus(
+            "Unsupported four-byte CFS status without a hub lane mask")
     elif len(reply.payload) == 6:
         state = reply.payload[3]
         if state not in range(6):
@@ -832,8 +867,36 @@ class BoxDriver:
         self.address = _box_address(address)
         # Called with the address for every reply rejecting a corrupted frame.
         self.on_bad_crc = on_bad_crc
+        # True once this box identified itself as firmware 113, which
+        # reports the lanes separately from its status.
+        self.legacy = False
+        self._lanes = 0
+        self.invalidate_status()
+
+    def invalidate_status(self):
+        """Discard status replies still under way, as after a reconnect."""
+        self._status_epoch = object()
+        self._status_query = object()
+        self._reader_status = None
+
+    @property
+    def mask_blocked(self):
+        check = getattr(self.serial, "cfs_mask_blocked", None)
+        return check is not None and check(self.address) is True
+
+    @property
+    def reader_ready(self):
+        return self._reader_status is not None and not self.mask_blocked
+
+    @property
+    def scan_ready(self):
+        return (self.reader_ready
+                and self._reader_status.box_state == BOX_STATE_IDLE
+                and self._reader_status.downstream_mask == 0)
 
     def _exchange(self, command, payload=(), timeout=DEFAULT_TIMEOUT):
+        if command == CMD_RFID_CONTROL and not self.reader_ready:
+            raise ProtocolError("CFS reader requires verified normal status")
         request = build_485_body(
             self.address, command, payload, header_byte=0xFF
         )
@@ -861,10 +924,49 @@ class BoxDriver:
     @contextmanager
     def load_session(self):
         with self.serial.request_session() as transport:
-            yield BoxDriver(transport, self.address, self.on_bad_crc)
+            driver = BoxDriver(transport, self.address, self.on_bad_crc)
+            driver.legacy, driver._lanes = self.legacy, self._lanes
+            yield driver
+
+    def check_legacy_version(self):
+        # The remaining bytes identify the device. Never log the frame.
+        request = build_485_body(
+            self.address, CMD_VERSION_SN, b"", header_byte=0xFF)
+        reply = self.serial.cmd_send_data_with_response(request, 0.5)
+        if (not reply or len(reply) != 28
+                or bytes(reply[:5]) != bytes(
+                    (0xf7, self.address, 25, 0, CMD_VERSION_SN))
+                or not check_485_frame_crc(reply)[0]
+                or bytes(reply[5:8]) != b"113"):
+            raise ProtocolError("Cannot verify CFS version 113")
+
+    def query_legacy_idle(self):
+        frame = self._exchange(CMD_BOX_STATE, (), 0.3)
+        if not frame:
+            raise ProtocolError("Missing four-byte status")
+        reply = decode_reply(frame, self.address, CMD_BOX_STATE)
+        if reply.status != STATUS_OK or len(reply.payload) != 4:
+            raise ProtocolError(
+                "Legacy status 0x%02x, length %d"
+                % (reply.status, len(reply.payload)))
+        flags, state = reply.payload[2:]
+        detail = "Legacy state=%d events=0x%02x" % (state, flags)
+        if flags & 0xe0 or state not in (BOX_STATE_IDLE, BOX_STATE_RELOAD):
+            raise ProtocolError(detail)
+        if flags or state != BOX_STATE_IDLE:
+            raise LegacySettling(detail)
+        return struct.unpack("b", reply.payload[:1])[0], reply.payload[1]
+
+    def unload_legacy_buffer(self, local, timeout):
+        frame = self._exchange(CMD_UNLOAD, (_slot_mask(local), 0), timeout)
+        if not frame:
+            return None
+        return decode_unload_reply(frame, self.address, 0)
 
     def unload_buffer(self, timeout=DEFAULT_TIMEOUT):
-        frame = self._exchange(CMD_UNLOAD, (0, 0), timeout)
+        # Stock names the lane on 113. Newer firmware takes none.
+        lanes = self._lanes if self.legacy else 0
+        frame = self._exchange(CMD_UNLOAD, (lanes, 0), timeout)
         return (
             None if not frame else decode_unload_reply(frame, self.address, 0)
         )
@@ -934,8 +1036,78 @@ class BoxDriver:
         return self._query_byte(CMD_BUFFER, (), timeout)
 
     def query_box_state(self, timeout=POLL_TIMEOUT):
-        frame = self._exchange(CMD_BOX_STATE, (), timeout)
-        return None if not frame else decode_box_state(frame, self.address)
+        # The status poll and an operation can read at the same time. Both
+        # replies are valid; only the newest one may verify the reader.
+        epoch = self._status_epoch
+        query = self._status_query = object()
+        self._reader_status = None
+        flags = 0
+        if not self.legacy:
+            frame = self._exchange(CMD_BOX_STATE, (), timeout)
+            if not frame or epoch is not self._status_epoch:
+                return None
+            short = short_box_state(frame, self.address)
+            if short is None:
+                reply = decode_box_state(frame, self.address)
+                if (query is self._status_query
+                        and reply.status == STATUS_OK
+                        and reply.slot_events is None
+                        and reply.downstream_mask is not None):
+                    self._reader_status = reply
+                return reply
+            flags = short.payload[2]
+        # Hold the bus: a command between the status and its lanes would
+        # combine two different moments.
+        with self.load_session() as session:
+            if not self.legacy:
+                session._check_113()
+            reply = session._read_legacy_state(flags, timeout)
+        if reply is None or epoch is not self._status_epoch:
+            self.legacy = False
+            return None
+        if session.legacy:
+            self.legacy, self._lanes = True, session._lanes
+        elif reply.slot_events is None:
+            self.legacy = False
+        return reply
+
+    def _read_legacy_state(self, flags, timeout):
+        """Complete a four-byte status with 113's separate lane reading.
+
+        The reader stays unverified: 113 may move filament on a reader
+        command, so RFID is not used with it.
+        """
+        for _ in range(LEGACY_STATE_READS):
+            frame = self._exchange(CMD_BOX_STATE, (), timeout)
+            if not frame:
+                return None
+            short = short_box_state(frame, self.address)
+            if short is None:
+                # A slot event is delivered once. Anything else is not 113's
+                # normal status, so identify the box again.
+                reply = decode_box_state(frame, self.address)
+                if reply.slot_events is None:
+                    self.legacy = False
+                return reply
+            # Motor events are consumed by each read. Keep them all.
+            flags |= short.payload[2]
+            lanes = [self.query_hub_mask(timeout) for _ in range(2)]
+            if (None not in lanes and lanes[0].value is not None
+                    and lanes[0].value == lanes[1].value):
+                self._lanes, self.legacy = lanes[0].value, True
+                reply = decode_box_state(frame, self.address, self._lanes)
+                data = bytearray(reply.payload)
+                data[2] |= flags
+                return replace(reply, payload=bytes(data))
+            # Moving filament, or a lost reply that newer statuses clear.
+        raise ProtocolError("CFS lane readings did not settle")
+
+    def _check_113(self):
+        try:
+            self.check_legacy_version()
+        except ProtocolError:
+            raise UnsupportedBoxStatus(
+                "Unsupported four-byte CFS status without a hub lane mask")
 
     def query_encoder(self, timeout=POLL_TIMEOUT):
         frame = self._exchange(CMD_ENCODER, (1,), timeout)
@@ -985,6 +1157,8 @@ class BoxDriver:
 
     def force_rfid_read(self, mask=0x0F, timeout=None):
         mask = _rfid_mask(mask)
+        if not self.scan_ready:
+            raise ProtocolError("CFS scan requires an idle, clear hub")
         if timeout is None:
             selected = bin(mask).count("1")
             timeout = (

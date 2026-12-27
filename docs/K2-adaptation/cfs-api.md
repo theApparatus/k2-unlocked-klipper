@@ -9,12 +9,13 @@ remain available. The shared interface version is independent of the
 existing `box` status schema version and revision.
 
 Touchscreen, Mainsail and Fluidd filament controls use this same interface and
-the same change executor. Manual G-code controls (`BOX_SELECT_SLOT`, `BOX_LOAD`
-and `BOX_UNLOAD`, including their load/unload macros) share its readiness
-checks: pause a running print before using them, and wait for homing or another
-filament operation to finish. Slicer tool changes and deferred completion unload
-use the print-aware executor directly. `BOX_LOAD` remains a feed-only command;
-use full slot selection for heating, hotend feed and purge.
+the same change executor. Manual G-code controls (`BOX_SELECT_SLOT`,
+`BOX_LOAD`, `BOX_UNLOAD` and `BOX_RELEASE`, including their load/unload macros)
+share its readiness checks: pause a running print before using them, and wait
+for homing or another filament operation to finish. Slicer tool changes and
+deferred completion unload use the print-aware executor directly. `BOX_LOAD`
+remains a feed-only command; use full slot selection for heating, hotend feed
+and purge.
 
 ## Discovery and Moonraker
 
@@ -135,8 +136,8 @@ Example submission, with values copied from current info:
 {"request":{"api_version":1,"request_id":"<session>:1","topology":"<topology>","operation":"load","slot":0,"temperature":220}}
 ```
 
-Operations are `load`, `unload` and `rfid_refresh`. Physical slot indices
-are zero-based, 0–15, and require an identified online controller. Use
+Operations are `load`, `unload`, `release` and `rfid_refresh`. Physical slot
+indices are zero-based, 0–15, and require an identified online controller. Use
 `"external"` for the external spool; never cache its numeric index, which
 can change with controller topology. For unload only, `"loaded"` resolves
 the current loaded source at execution. An explicitly selected unload
@@ -158,6 +159,16 @@ Load calls the native slot-selection workflow with flushing enabled;
 unload calls native unload. Active printing is rejected; paused and idle
 operations still pass native interlocks and recovery checks. External
 filament handling may require a manual user step.
+
+`release` (API revision 1) runs `BOX_RELEASE` for filament that will not
+unload. Its slot is always `"loaded"`. It is accepted without a ready CFS, and
+losing the CFS does not end it. `succeeded` means that it ran, not that the
+path is clear: show `result.message`, which says what the sensors read and
+what to do next. With `result.pull_by_hand` true, the printhead still holds
+filament that the CFS also grips. Once the user has pulled it out there and the
+printhead sensor is clear, submit `release` again with `"cfs_only":true` to let
+the CFS pull the rest. That request fails if the sensor sees filament, so it
+never heats or moves the toolhead or extruder.
 
 `result` and `cancel` take only version and the issued ID:
 

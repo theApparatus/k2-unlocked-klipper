@@ -8,6 +8,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "klippy"))
+from gcode import CommandError
 from extras import homing
 from extras import motor_control as motor
 from extras import force_stop_homing
@@ -95,6 +96,32 @@ class HomingTests(unittest.TestCase):
             self.phoming.cmd_G28(self.gcmd)
         self.assertEqual(self.modes()[-2:], [(0x82, 2), (0x81, 2)])
         self.kin.home.assert_not_called()
+
+    def test_lost_motor_reply_is_a_command_error_after_cleanup(self):
+        # Any other exception from G28 would shut Klipper down.
+        self.printer.command_error = CommandError
+        query = self.control.query_kinematic_protection_status
+
+        def lose(*args, **kwargs):
+            self.control.query_kinematic_protection_status = query
+            self.control.set_homing_stall_mode = set_mode
+            raise RuntimeError("no response for addr=0x81 func=0x04")
+
+        set_mode = self.control.set_homing_stall_mode
+        for stage, name in (("start", "set_homing_stall_mode"),
+                            ("end", "query_kinematic_protection_status")):
+            with self.subTest(stage=stage):
+                self.kin.home.reset_mock()
+                setattr(self.control, name, lose)
+                with self.assertRaisesRegex(
+                        CommandError, "did not reply correctly. Home again"):
+                    self.phoming.cmd_G28(self.gcmd)
+                self.assertEqual(self.kin.home.called, stage == "end")
+                self.assertEqual(self.modes()[-2:], [(0x82, 2), (0x81, 2)])
+                self.kin.clear_homing_state.assert_called_with("xyz")
+                self.printer.objects[
+                    "stepper_enable"].motor_off.assert_called()
+                self.assertIsNone(self.printer.shutdown)
 
     def test_failed_mode_restore_shuts_down(self):
         original = self.control.set_homing_stall_mode

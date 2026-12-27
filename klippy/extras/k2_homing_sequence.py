@@ -9,10 +9,14 @@ import math
 import gcode
 import stepper
 from .display_status import activity
+from .virtual_sdcard import check_print_cancelled
 
 
 DEFAULT_CLEARANCE = 5.
 DEFAULT_PROBE_MAX_TEMPERATURE = 150.
+CHECK_XY_PATH = (
+    "Check that nothing on the printhead touches the door or frame, nothing "
+    "is in its path, and the belts are not rubbing, ")
 
 
 def bed_drop_speed(printer):
@@ -70,11 +74,23 @@ class K2Homing:
         self.homing = self.printer.load_object(config, "homing")
         self.printer.load_object(config, "print_watch")
         self.printer.register_event_handler("klippy:ready", self._track_xy)
+        self.homing_xy = self.cancel_requested = False
+        self.printer.register_event_handler(
+            "pause_resume:cancel_requested", self._note_cancel_requested)
+        for event in ("pause_resume:cancelled", "virtual_sdcard:load_file"):
+            self.printer.register_event_handler(event, self._clear_cancel)
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
         self.gcode.register_command("HOME_FOR_PRINT", self.cmd_HOME_FOR_PRINT,
                                     desc=self.cmd_HOME_FOR_PRINT_help)
+
+    def _note_cancel_requested(self):
+        # The CANCEL_PRINT command itself waits until homing returns.
+        self.cancel_requested = True
+
+    def _clear_cancel(self):
+        self.cancel_requested = False
 
     def _track_xy(self):
         enables = self.printer.lookup_object("stepper_enable")
@@ -112,6 +128,7 @@ class K2Homing:
             "ACTIVITY=cooling_nozzle_to_probe" % self.probe_max_temperature)
 
     def _home(self, gcmd, print_start=False):
+        check_print_cancelled(self.printer)
         cool_nozzle = print_start
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
@@ -184,7 +201,8 @@ class K2Homing:
         return True
 
     def _run_managed(self, toolhead, probe, zone, homed, axes, inspection,
-                     cool_nozzle, standby, refresh_z=False):
+                     cool_nozzle, standby, refresh_z=False, retried=False):
+        self.homing_xy = False
         managed = self.printer.lookup_object("motor_control", None)
         if managed is not None:
             managed.wait_for_homing_ready()
@@ -218,13 +236,64 @@ class K2Homing:
                         inspection is not None and inspection.blocked))
             if inspection is not None and inspection.blocked:
                 raise self._bed_inspection_error(error) from error
-            raise
+            if not owned or not self.homing_xy:
+                raise
+            faulted, cleared = self.homing.finish_xy_fault_abort()
+            if not faulted:
+                raise
+            motors = " and ".join(axis.upper() for axis in faulted)
+            if (not cleared or retried
+                    or not self._can_retry_xy(axes, standby)):
+                raise self._xy_fault_error(
+                    motors, cleared, retried, error) from error
+        else:
+            return
         finally:
             if owned and self.homing._session_active:
                 try:
                     self.homing._restore_homing_stall_mode()
                 finally:
                     self.homing.end_homing_session()
+
+        # The abort released the motors, so every reference is gone. Repeat
+        # the whole sequence, including the bed clearance, exactly once.
+        self.gcode.respond_info(
+            "The %s motor lost its position while homing. The fault has "
+            "cleared, so homing will start over once." % motors)
+        if "z" in axes:
+            axes = list("yxz")
+        else:
+            axes = [axis for axis in "yx" if axis in axes or axis in homed]
+        homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+        # Print start normally homes XY while the bed lowers. Wait for it
+        # here, as an idle home does, because the first attempt was cut short.
+        self._run_managed(toolhead, probe, zone, homed, axes, inspection,
+                          cool_nozzle, standby=True, retried=True)
+
+    def _can_retry_xy(self, axes, standby):
+        if self.printer.is_shutdown() or self.cancel_requested:
+            return False
+        # Z is unknown now. Retry only if the sequence lowers the bed first.
+        align = self.printer.lookup_object("z_align", None)
+        if align is None:
+            return False
+        state = align.get_status(self.reactor.monotonic())["state"]
+        return "z" in axes or (standby and state == "idle")
+
+    def _xy_fault_error(self, motors, cleared, retried, error):
+        message = "Homing stopped because the %s motor lost its position%s. "
+        message %= motors, " again after one retry" if retried else ""
+        for line in str(error).splitlines():
+            if line.startswith("Where: "):
+                message += line + " "
+        if cleared:
+            message += CHECK_XY_PATH + "then home all axes again."
+        else:
+            message += ("The fault could not be cleared. Turn the printer "
+                        "off and on, then home all axes.")
+        # The advice above replaces the general advice for this fault.
+        detail = str(error).rpartition("\nDetails: ")[2]
+        return self.printer.command_error("%s (%s)" % (message, detail))
 
     def _start_probe_cooldown(self, gcmd):
         heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -298,6 +367,7 @@ class K2Homing:
 
         # Back away from each switch at reduced acceleration.
         _, previous_accel = toolhead.get_max_velocity()
+        self.homing_xy = True
         try:
             toolhead.set_max_velocities(
                 None, min(previous_accel, self.xy_backoff_accel), None, None)
@@ -319,11 +389,16 @@ class K2Homing:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
+            self.homing_xy = False
             if configured_align is not None:
                 if z_unknown and not standby:
                     configured_align.wait_prepare_complete()
+                # The bed is at rest. The session cleanup drops the position
+                # references, as it does for any other error here.
+                check_print_cancelled(self.printer)
                 if park is None or not self._retry_wipe_valid(toolhead, park):
                     self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+                check_print_cancelled(self.printer)
 
                 def center_head():
                     self._move(toolhead, zone, [*probe.home_xy, None],
@@ -362,6 +437,7 @@ class K2Homing:
             # cooldown; only nozzle contact needs to wait for temperature.
             if cool_nozzle:
                 self._wait_for_probe_temperature()
+            check_print_cancelled(self.printer)
             if not z_unknown:
                 probe.stage_contact_approach(toolhead)
             self._home_axis("z")
@@ -427,11 +503,20 @@ class K2Homing:
         try:
             self.homing.cmd_G28(self.gcode.create_gcode_command(
                 "G28", "G28 " + axis, {axis: ""}))
-        except Exception:
+        except Exception as error:
             if axis in ("X", "Y"):
                 logging.exception(
                     "k2_homing_sequence: %s home failed position=%s", axis,
                     toolhead.get_position())
+                missed = "No trigger on stepper_%s after full movement" % (
+                    axis.lower())
+                if str(error) == missed:
+                    # The motors did as told, so something moved or is in the
+                    # way. Repeating the move would push against it again.
+                    raise self.printer.command_error(
+                        "Homing %s stopped because the printhead did not find "
+                        "the end of its travel. %sthen home again. (%s)"
+                        % (axis, CHECK_XY_PATH, missed)) from error
             raise
         if axis in ("X", "Y"):
             logging.info("k2_homing_sequence: %s home complete position=%s",

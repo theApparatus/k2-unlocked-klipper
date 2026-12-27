@@ -46,6 +46,18 @@ printer's qualified `cut_pos_x`; no machine-specific cutter calibration is
 supplied. The extended-zone service helper is loaded during configuration so
 cutter, wastebin and cleaning travel share its bounded corridor.
 
+`cut_strikes` in `[box]` (1 to 3, default 1) sets how often the cutter strikes
+the same spot before the filament is retracted 3 mm. The lever must be back in
+standby before each further strike, and a motor fault ends the cut. If the
+lever sticks, the cutter tries again, but a cut never makes more than three
+strokes in all. `BOX_UNLOAD STRIKES=3` uses another number for that unload
+only. `BOX_CUT` does not take `STRIKES`: it retracts the filament each time, so
+repeating it strikes another spot.
+
+Every cut writes a line to `klippy.log` with a saved cut number, the strikes,
+all strokes including retries, and the lever sensor edges. Two edges per stroke
+are expected. A different count is only logged.
+
 Printer profiles must provide the corresponding fan, heater, sensor and MCU
 configuration. Macros such as HOME_IF_NEEDED and _RETRACT_WIPE remain in
 k2-unlocked-config. The driver supplies NOZZLE_CLEAN and the BOX commands;
@@ -88,6 +100,47 @@ invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.
 
+A CFS unit can answer a poll without identifying the loaded filament path.
+A four-byte normal status (command `0x0A`, status zero) lacks the downstream
+lane mask. The unit stays online and reports `UNSUPPORTED_STATUS` with a
+firmware compatibility message. Its state is unknown. A four-byte slot event
+(status `0x30`) still follows the existing event handling rules.
+
+While this fault is present, `data_ready` is false and `loaded_slot` is null.
+Loads and unloads require a fresh, usable status from every controller. If
+the feeding unit loses usable status, printing pauses for manual recovery.
+A valid six-byte status clears the format fault. If replies stop, the usual
+disconnect threshold applies. This diagnostic does not enable control of
+controllers with a different protocol.
+
+With one idle unit reporting this fault, `BOX_QUERY_HUB` reads the
+downstream sensors twice in one serial session. The console reports
+the hub mask, the asserted lane (A through D, none or conflict), and the
+printhead sensor. The command discards inconsistent or expired samples.
+It does not run RFID, change the loaded slot or permit a load. A zero mask
+only means no hub sensor was active. Filament can remain elsewhere in
+the tube. Separate sensor replies cannot provide an atomic status.
+
+At discovery the normal status poll runs before RFID initialization. This
+preserves slot events while checking for a valid six-byte normal status
+from every discovered controller. No RFID policy command (even disabling
+insertion reading) or forced scan is sent with an unknown status format.
+Startup scans also require idle controllers, empty downstream masks, clear
+hub readings and a clear printhead sensor. After a reconnect or a skipped
+initialization, a successful poll can restore the reader policy without
+replaying startup scans. The response format check does not identify a
+specific firmware version.
+
+The two sensor selectors share the same reply format and command (0x08).
+After a timeout the serial worker refuses further sensor queries and RFID
+writes to that address, including queued requests and explicit retries.
+A serial port reopen or a new box driver cannot establish that a delayed
+reply has left the bus. The affected box reports `SENSOR_REPLY_UNCERTAIN`
+and serial status lists `blocked_cfs_masks`. Stop the job, let the printer
+cool, and power cycle the printer and CFS together before using the path.
+The block lasts for the lifetime of the Klipper serial transport object.
+A host-only restart is not proof that the controller has reset.
+
 Between five-second idle snapshots, Klipper checks online CFS inlet masks
 once per second. A change triggers a full snapshot immediately. Tracking
 retains its own polling schedule. Exclusive operations such as a forced RFID
@@ -124,6 +177,57 @@ nozzle reaches the target filament temperature. A hotter transition purge is
 followed by a prime at print temperature after cooling. The final snap retract
 is restored when motion returns to the print; a paused print restores it after
 `RESUME_BASE`.
+
+When an unload keeps failing, `BOX_RELEASE` lets go of the filament so it can
+be pulled out by hand. It parks at the chute, heats the nozzle for the loaded
+filament and backs the extruder out in 20 mm steps. The CFS takes up each step,
+and the extruder stops when the printhead sensor clears, when it is 40 mm ahead
+of what the CFS odometer shows, or after 200 mm. The buffer holds about 40 mm:
+an unbroken filament that is turned back further than that wedges at the
+printhead. The same 40 mm applies when the CFS does not answer, because it may
+still grip its end. Only the external spool, and a loose piece at the printhead
+whose hub lane is already clear, are backed out 200 mm without the CFS.
+
+It then turns the extruder motor off, since an enabled motor holds whatever is
+between the gears, and the CFS pulls. If the printhead sensor is clear or the
+buffer emptied, that is the path retract that ends a normal unload, without the
+toolhead moves after a stall. If the buffer does not empty, which fails a normal
+unload, the filament is probably broken: the CFS pulls until its hub lane
+clears, for at most five pulls of about five seconds. It stops earlier on a
+motor stall, a lost reply, a cancelled API request, or two pulls in a row
+without odometer movement. A cancel takes effect only after a path retract. A
+last cut known to be unfinished rules that retract out while the printhead
+sensor sees filament.
+
+If the printhead does not let go, pull the filament out there. The CFS still
+grips its end, so `BOX_UNLOAD` or `BOX_RELEASE CFS_ONLY=1` has to pull the rest
+back. `CFS_ONLY=1` refuses unless the printhead sensor is clear, so nothing
+heats and only the CFS moves.
+
+Release works with a latched CFS fault, the external spool, or no CFS. It never
+feeds forward. It never cuts either, because a second cut after an unfinished
+one can leave a loose piece. The nozzle heater is off afterwards, including
+after a failure.
+
+The command reports what the sensors read in one line, followed by up to three
+numbered steps. A `Release details` line in the console and log has the
+distances and sensor states. Filament resting on the printhead switch reads the
+same as gripped filament, so a detected sensor does not show whether the gears
+let go, and no sensor sees inside the tube. The report also says so when the
+last cut did not finish. The slot stays loaded
+until the sensors clear; it can then be loaded again without a restart. A
+printing job refuses the command. A paused one accepts it, and `RESUME` then
+needs a slot to be loaded first.
+
+The driver saves that a cut has started just before the stroke, and clears it
+once the cutter is back in standby, the printhead sensor clears, or a purge has
+moved the filament on. A cut stopped by a motor fault or a firmware crash is
+therefore still known after a restart, as `cut_unfinished` in the `box` status.
+Unloads and tool changes then stop before heating or moving and point to
+`BOX_RELEASE`: they would retract and cut again, and the piece between the two
+cuts could come loose. A retry of the same change, which has not moved the
+filament since, and `BOX_CUT` still cut. The settings file is not forced to
+disk, so a power loss can lose the record.
 
 The `[box]` purge lengths are millimetres of filament sent into the chute,
 separate from `hotend_feed_length`. A continuously loaded CFS slot gets

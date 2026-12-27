@@ -177,6 +177,8 @@ class Printer:
     def __init__(self):
         self.reactor = Reactor()
         self.firmware = Firmware()
+        self.start_args = {}
+        self.get_start_args = lambda: self.start_args
         self.events = {}
         self.objects = {}
         self.shutdown = None
@@ -796,6 +798,310 @@ class HostTests(unittest.TestCase):
         self.assertIn("Motor protection fault", self.printer.shutdown)
         self.assertFalse(self.control.is_ready)
 
+    def _motor_fault(self, code):
+        item = {"error_code": code, "warning_code": 0, "has_error": True,
+                "active": True, "axis": "x"}
+        self.control._handle_active_fault(
+            {"source": "stall_pin:1", "axes": {"x": item}}, 1.,
+            during_homing=False)
+
+    def _status(self, name, **status):
+        self.printer.objects[name] = mock.Mock(
+            get_status=mock.Mock(return_value=status))
+
+    def _head_moves_left_from(self, x, speed=100.):
+        start = self.printer.reactor.now
+        trapq = mock.Mock()
+        trapq.get_trapq_position.side_effect = (
+            lambda now: ((x - (now - start) * speed, 0., 5.), speed))
+        trapq.extract_trapq.return_value = ([SimpleNamespace(
+            print_time=start, move_t=100., x_r=-1., y_r=0., z_r=0.)], None)
+        self.printer.objects["motion_report"] = SimpleNamespace(
+            dtrapqs={"toolhead": trapq})
+        self.printer.objects["mcu"].estimated_print_time = lambda now: now
+        self.printer.objects["toolhead"].get_kinematics(
+            ).get_status.return_value = {
+                "homed_axes": "xyz", "axis_minimum": (-4., -6.2, -3.),
+                "axis_maximum": (352.5, 352., 352.5)}
+
+    def _stall_signal(self, code, delay=0., axis="x"):
+        """Signal a stall, then answer the motor query after a delay."""
+        reactor = self.printer.reactor
+        self.printer.firmware.errors[
+            {"x": 0x82, "y": 0x81, "z": 0x83}[axis]] = code
+        event = reactor.now
+        reactor.now += delay
+        self.control.note_stall_pin_event(axis, 1, event)
+        reactor.now += delay
+        reactor.callbacks.pop()(reactor.now)
+
+    def test_location_is_from_the_signal_not_the_later_query(self):
+        self.start()
+        self._head_moves_left_from(300.)
+        self._stall_signal(1 << 8, delay=1.)
+        lines = self.printer.shutdown.splitlines()
+        self.assertEqual(lines[0], "Stopped: the X motor could not keep up.")
+        self.assertEqual(lines[1], "Where: front right (about X300 "
+                                   "Y0), moving toward the left.")
+        fault = self.control.get_status()["last_fault"]
+        self.assertEqual(fault["where"], lines[1])
+        self.assertEqual(fault["position"], [300., 0., 5.])
+        self.assertEqual(fault["direction"], [-1., 0., 0.])
+
+    def test_fault_at_the_cutter_gets_cutter_checks(self):
+        # A real crash: the cut stroke stopped both motors at X-8 Y200.
+        self.printer.objects["box"] = SimpleNamespace(
+            cutting=True, cut_y=200., clean_chute_right_x=154.)
+        for code in (1 << 8, 1 << 2):
+            with self.subTest(code=code):
+                self.printer.shutdown = None
+                self.start()
+                self._status("bed_mesh", mesh_min=(5., 5.), mesh_max=(
+                    345., 345.), probed_matrix=[[1., 0., 0.]] + [[0.] * 3] * 2)
+                self._head_moves_left_from(-8.)
+                self._stall_signal(code)
+                message = self.printer.shutdown
+                for text in ("at the filament cutter, on the left side "
+                             "(about X-8 Y0)", "1. Check the cutter "
+                             "lever moves freely and springs back.",
+                             "2. Clear any filament or plastic jammed",
+                             "run cutter calibration"):
+                    self.assertIn(text, message)
+                for text in ("raised plate", "door", "belts", "bump"):
+                    self.assertNotIn(text, message)
+                self.control._handle_shutdown()
+                self.printer.reactor.now += 10.
+
+    def test_a_pending_stall_query_is_waited_for(self):
+        self.start()
+        reactor = self.printer.reactor
+        started = reactor.monotonic()
+        self.assertFalse(self.control.wait_stall_queries(("x", "y"), started))
+        for code, stopped in ((0, False), (1 << 8, True)):
+            with self.subTest(code=code):
+                reactor.now += 1.
+                started = reactor.monotonic()
+                self.printer.firmware.errors[0x82] = code
+                self.control.note_stall_pin_event("x", 1, started)
+                pause = lambda until: reactor.callbacks.pop()(until)
+                with mock.patch.object(reactor, "pause", pause):
+                    self.assertTrue(
+                        self.control.wait_stall_queries(("x", "y"), started))
+                self.assertEqual(self.control._stall_queries, 0)
+                self.assertEqual(bool(self.printer.shutdown), stopped)
+        self.assertFalse(self.control.wait_stall_queries(
+            ("x", "y"), started + 1.))
+
+    def test_second_motor_is_named_without_being_queried(self):
+        self.start()
+        for age, states, named in (
+                (0., {"x": 1, "y": 1}, True), (5., {"x": 1, "y": 1}, False),
+                (0., {"x": 1, "y": 0}, False)):
+            with self.subTest(age=age, states=states):
+                self.control.stall_monitor.states.update(states)
+                self.control._stall_last_event["y"] = (
+                    self.printer.reactor.now - age)
+                before = len(self.printer.firmware.requests)
+                self._motor_fault(1 << 8)
+                self.assertEqual(
+                    len(self.printer.firmware.requests), before)
+                self.assertEqual(
+                    "X motor could not keep up; the Y motor also signalled a "
+                    "fault." in self.printer.shutdown, named)
+                self.assertEqual("Y not read" in self.printer.shutdown, named)
+
+    def test_location_not_known_without_a_usable_reading(self):
+        self.start()
+        self._head_moves_left_from(300.)
+        # A periodic check can find a fault long after it happened.
+        self._motor_fault(1 << 8)
+        self.assertEqual(self.printer.shutdown.splitlines()[1],
+                         "Where: position not known.")
+        for error in (KeyError, None):
+            self.setUp()
+            self.start()
+            self.printer.objects.pop("motion_report", None)
+            if error is not None:
+                self._head_moves_left_from(300.)
+                self.printer.objects["motion_report"].dtrapqs[
+                    "toolhead"].get_trapq_position.side_effect = error
+            self._stall_signal(1 << 8)
+            self.assertEqual(self.printer.shutdown.splitlines()[1],
+                             "Where: position not known.")
+
+    def test_crash_explains_itself_and_again_after_restart(self):
+        self.start()
+        # Values from a real crash into a plastic blob on the bed.
+        self._head_moves_left_from(129.)
+        self._status("print_stats", filename="test.gcode")
+        self._status("bed_mesh", mesh_min=(5., 5.), mesh_max=(345., 345.),
+                     probed_matrix=[[.46, -.47, -.39], [-.43, -.37, -.30],
+                                    [-.36, -.30, -.23]])
+        self._stall_signal(1 << 8)
+        message = self.printer.shutdown
+        for text in ("X motor could not keep up", "about X129 Y0",
+                     "test.gcode", "0.9 mm bump near X5 Y5",
+                     "Look for plastic", "Motor protection fault on axes X"):
+            self.assertIn(text, message)
+
+        again = Printer()
+        again.start_args = self.printer.start_args
+        control = motor.MotorControl(make_config(again))
+        for callback in again.nozzle.callbacks:
+            callback()
+        self.printer, self.control = again, control
+        self.start()
+        raw = [c.args[0] for c in again.gcode.respond_raw.call_args_list
+               if "Before this restart" in c.args[0]]
+        self.assertEqual(len(raw), 1)
+        self.assertIn("X129 Y0", raw[0])
+        self.assertNotIn("\n", raw[0])
+        self.assertEqual(again.start_args, {})
+        # The place survives the restart with the message it belongs to.
+        fault = control.get_status()["last_fault"]
+        self.assertEqual(fault["position"][:2], [129., 0.])
+        self.assertIn(fault["where"], raw[0])
+
+    def test_no_place_is_reported_for_a_fault_without_one(self):
+        self.start()
+        self.assertIsNone(self.control.get_status()["last_fault"])
+        self._head_moves_left_from(300.)
+        self.control._handle_active_fault({
+            "source": "stall_pin:1", "location": {"where": "Where: a."},
+            "axes": {"e": {"error_code": 1 << 8, "warning_code": 0,
+                           "has_error": True, "active": True}}},
+            1., during_homing=False)
+        # An extruder fault has no place on the bed.
+        self.assertIsNone(self.control.get_status()["last_fault"])
+        self.control.last_fault = {"where": "Where: an older fault."}
+        self._motor_fault(1 << 8)
+        self.assertIsNone(self.control.get_status()["last_fault"])
+
+    def test_other_motor_faults_do_not_claim_a_collision(self):
+        self.start()
+        self._motor_fault(1 << 11)
+        self.assertIn("phase connection problem", self.printer.shutdown)
+        self.assertIn("motor phase not connected", self.printer.shutdown)
+        self.assertNotIn("Look for plastic", self.printer.shutdown)
+
+    def explain(self, error=0, warning=0, axis="x", **detail):
+        fault = {"error_code": error, "warning_code": warning, **detail}
+        text = motor.explain_motor_faults(
+            {axis: fault}, "Stopped:", motor.RECOVER_RESTART)
+        steps = [line for line in text.splitlines() if line[0].isdigit()]
+        self.assertTrue(text.startswith("Stopped: the "))
+        self.assertLessEqual(len(steps), 3)
+        self.assertIn("klippy.log", steps[-1])
+        return text
+
+    def test_every_known_fault_bit_has_advice(self):
+        expected = {
+            0: ("encoder", "cable"), 1: ("encoder", "cable"),
+            2: ("current", "plastic"), 3: ("current", "plastic"),
+            4: ("current", "plastic"), 5: ("speed", "acceleration"),
+            6: ("position", "acceleration"), 7: ("position", "acceleration"),
+            8: ("keep up", "plastic"), 9: ("self-check", "cable"),
+            10: ("self-check", "cable"), 11: ("phase", "cable"),
+            12: ("phase", "cable"), 13: ("self-check", "cable")}
+        self.assertEqual(set(expected), set(motor.ERROR_CODE_LABELS))
+        for bit, words in expected.items():
+            with self.subTest(bit=bit):
+                text = self.explain(1 << bit)
+                for word in words:
+                    self.assertIn(word, text)
+                self.assertNotIn("unknown", text)
+                self.assertEqual("belts" in text, "plastic" in words)
+                self.assertEqual("turn the printer on" in text,
+                                 "cable" in words)
+
+    def test_every_known_warning_bit_has_advice(self):
+        expected = {0: ("communication", "cable"),
+                    1: ("supply voltage", "power supply"),
+                    2: ("overheating", "cool")}
+        self.assertEqual(set(expected), set(motor.WARNING_CODE_LABELS))
+        for bit, words in expected.items():
+            with self.subTest(bit=bit):
+                text = motor.explain_motor_warning(
+                    {"x": {"error_code": 0, "warning_code": 1 << bit}})
+                for word in words:
+                    self.assertIn(word, text)
+                self.assertNotIn("unknown", text)
+
+    def test_unknown_fault_bit_says_so_and_shows_the_code(self):
+        self.start()
+        self._motor_fault(1 << 20)
+        message = self.printer.shutdown
+        for text in ("X motor reported unknown fault 0x100000. The "
+                     "cause is unknown.", "1. Note this message. Look for "
+                     "anything blocking the head or "
+                     "bed.", "restart firmware, then home",
+                     "share klippy.log", "X error 0x100000"):
+            self.assertIn(text, message)
+        self.assertNotIn("Look for plastic", message)
+
+    def test_mixed_fault_bits_are_combined(self):
+        text = self.explain(1 << 8 | 1 << 4 | 1 << 11)
+        self.assertIn("could not keep up and had other faults", text)
+        self.assertIn("1. Look for plastic", text)
+        self.assertIn("2. Turn the printer off, then check the X motor", text)
+        text = self.explain(1 << 8 | 1 << 20)
+        self.assertIn("could not keep up and reported unknown fault", text)
+        self.assertNotIn("The cause is unknown", text)
+        said, _checks = motor.describe_motor_faults({
+            "x": {"error_code": 1 << 8}, "y": {"error_code": 1 << 8},
+            "z": {"error_code": 1}})
+        self.assertEqual(said, "the X and Y motors could not keep up; "
+                               "the Z motor had an encoder error")
+        # No mix of bits may break the message or exceed three steps.
+        for error in range(1, 1 << 15, 7):
+            self.explain(error, error & 15)
+
+    def test_unreadable_fault_still_gives_safe_steps(self):
+        self.start()
+        self.control._handle_unverified_axis_fault(
+            "x", "periodic_poll", RuntimeError("no response"),
+            during_homing=False)
+        for text in ("X motor gave no readable status. The cause is unknown.",
+                     "Look for anything blocking", "X not readable",
+                     "no response"):
+            self.assertIn(text, self.printer.shutdown)
+
+    def test_z_fault_checks_under_the_bed_and_warns_that_it_may_drop(self):
+        for axis in ("z", "z1"):
+            text = self.explain(1 << 3, axis=axis)
+            self.assertIn("Look under the bed", text)
+            self.assertIn("bed may drop", text)
+            self.assertNotIn("belts", text)
+            self.assertNotIn("door", text)
+        self.assertIn("bed may drop", self.explain(1 << 11, axis="z"))
+        self.assertNotIn("bed may drop", self.explain(1 << 8))
+
+    def test_warning_and_extruder_fault_advice_reach_the_console(self):
+        self.start()
+        respond = self.printer.gcode.respond_raw
+        respond.reset_mock()
+        self.control._emit_runtime_warning(
+            {"source": "test"}, {"x": {"error_code": 0, "warning_code": 4}})
+        line = respond.call_args[0][0]
+        self.assertIn("!! The X motor reported overheating", line)
+        self.assertIn("MCU overheating", line)
+        self.assertIsNone(self.printer.shutdown)
+        respond.reset_mock()
+        self.control._handle_active_fault({"source": "test", "axes": {
+            "e": {"error_code": 1 << 8, "warning_code": 0, "has_error": True,
+                  "active": True}}}, 1., during_homing=False)
+        line = respond.call_args_list[0][0][0]
+        self.assertIn("!! The extruder motor could not keep up. Check for "
+                      "tangled filament or a clogged nozzle", line)
+        self.assertNotIn("\n", line)
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_crash_report_failure_still_stops_the_printer(self):
+        self.start()
+        self.printer.get_start_args = mock.Mock(side_effect=RuntimeError)
+        self._motor_fault(1 << 8)
+        self.assertIn("Motor protection fault", self.printer.shutdown)
+
     def test_disconnect_clears_readiness_and_stops_timers(self):
         self.start()
         for callback in self.printer.events["klippy:disconnect"]:
@@ -817,8 +1123,10 @@ class HostTests(unittest.TestCase):
     def test_transport_failure_shuts_down_and_clears_readiness(self):
         self.start()
         self.control._handle_transport_disconnect("reader_error")
-        self.assertEqual(self.printer.shutdown,
-                         "Motor bus disconnected: reader_error")
+        for text in ("lost contact with the motor controllers",
+                     "check the motor cables",
+                     "Motor bus disconnected: reader_error"):
+            self.assertIn(text, self.printer.shutdown)
         self.assertFalse(self.control.is_ready)
 
     def test_small_offset_errors_allow_startup_and_status_on_all_axes(self):

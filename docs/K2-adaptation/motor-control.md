@@ -56,6 +56,30 @@ faults stop the printer; extruder faults pause an active print and attempt a
 verified clear. Warning codes are reported separately from error codes.
 A shared-bus I/O failure clears readiness and requests printer shutdown.
 
+Fault messages start with what happened, then list at most three things to do,
+and end with the technical detail and raw codes. `ERROR_ADVICE` and
+`WARNING_ADVICE` in `motor_control.py` map every known bit to its advice. A bit
+they do not cover, or a status that cannot be read, is reported as an unknown
+cause. Advice names things to check; it does not diagnose the part.
+
+The `Where:` line comes from the planned motion at the time the stall signal
+arrived, read before the motor is queried. It is the commanded position, so the
+head can be a little behind it. Places are as seen from the front of the
+printer. The line says the position is not known when an axis is not homed,
+while homing, or when a fault was found by the periodic check instead of a
+stall signal.
+
+`motor_control.last_fault` holds the same answer as data, so that a screen can
+draw it: `where` (that line, word for word), `axes`, `position` (X, Y, Z),
+`direction` and `zone`. A coordinate is null unless it was known, and `zone` is
+`cutter`, `chute`, `pad`, `behind` or null. It is null without a fault and is
+kept across one `RESTART` or `FIRMWARE_RESTART`, like the message. A display
+should only use it with a message that contains `where`.
+
+At the filament cutter, or while `[box]` is making a cut, the message asks for
+cutter checks instead. A second motor whose stall signal is already active is
+named too, but its fault is not queried because that would delay the shutdown.
+
 ## Upstream adaptations
 
 - Transparent responses use upstream `register_serial_response()` and its

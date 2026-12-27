@@ -9,7 +9,15 @@
 import logging
 from .motor_control import (
     MOTOR_COMMAND_TIMEOUT, MOTOR_NO_ACK_TIMEOUT,
+    RECOVER_POWER, explain_homing_fault,
     format_fault_summary as _format_motor_fault_summary)
+
+# The only motor fault homing may retry: the motor could not follow its
+# commanded position. The other error bits point at the motor or driver.
+POSITION_FAULT_CODE = 1 << 8
+# Stops that must stay stopped, even if a motor fault came first.
+FINAL_STOP_SOURCES = ("force_stop_homing_extra", "bed_inspection", "z_align")
+ABORT_CLEANUP_TIMEOUT = 5.
 
 
 def _klog(msg, *args, **kwargs):
@@ -34,6 +42,7 @@ class ManagedHomingMixin:
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
         self._debris_stop = False
+        self._xy_fault_axes = ()
         self._session_stall_mode_active = False
         self._reset_startup_motion_primes()
         self.printer.register_event_handler(
@@ -216,6 +225,7 @@ class ManagedHomingMixin:
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
         self._debris_stop = False
+        self._xy_fault_axes = ()
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
         return True
@@ -233,6 +243,7 @@ class ManagedHomingMixin:
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
         self._debris_stop = False
+        self._xy_fault_axes = ()
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
 
@@ -354,9 +365,11 @@ class ManagedHomingMixin:
                 self._invalidate_kinematic_homing_state()
                 steppers.set_motors_enable(["stepper_x", "stepper_y"], False)
         if persistent_faults:
-            self.motor_fault_abort_reason = (
+            self.motor_fault_abort_reason = explain_homing_fault(
+                persistent_faults,
                 "Persistent motor protection fault after abort cleanup (%s)"
-                % (self._format_fault_summary(persistent_faults),))
+                % (self._format_fault_summary(persistent_faults),),
+                RECOVER_POWER)
         result = self._build_homing_abort_result(
             protection_after_clear, persistent_faults)
         result["cleanup_pending"] = False
@@ -364,8 +377,40 @@ class ManagedHomingMixin:
         self._abort_cleanup_pending = False
         return result
 
+    def note_xy_position_fault(self, faults):
+        """Record a motor fault that may allow one XY homing retry."""
+        if (not faults or not set(faults) <= {"x", "y"}
+                or any(detail.get("error_code") != POSITION_FAULT_CODE
+                       for detail in faults.values())):
+            self._xy_fault_axes = ()
+        elif not self._session_aborted:
+            self._xy_fault_axes = tuple(sorted(faults))
+
+    def finish_xy_fault_abort(self):
+        """Return the X/Y motors that lost position, and if they recovered.
+
+        Recovered means every kinematic motor was read back without a fault
+        after the abort cleared the latches.
+        """
+        reactor = self.printer.get_reactor()
+        deadline = reactor.monotonic() + ABORT_CLEANUP_TIMEOUT
+        while (self._xy_fault_axes and self.is_homing_abort_in_progress()
+               and reactor.monotonic() < deadline):
+            reactor.pause(reactor.monotonic() + .05)
+        axes, result = self._xy_fault_axes, self._session_abort_result
+        if not axes or result is None or self.is_homing_abort_in_progress():
+            return axes, False
+        status = result["protection_after_clear"]
+        return axes, all(
+            status.get(axis, {}).get("active") is False
+            and status[axis].get("has_error") is False
+            for axis in self._lookup_motor_control().kinematic_axes)
+
     def request_homing_abort(self, reason, detail=None, abort_z_align=True,
                              keep_z_enabled=False):
+        if (isinstance(detail, dict)
+                and detail.get("source") in FINAL_STOP_SOURCES):
+            self._xy_fault_axes = ()
         if self._session_abort_result is not None:
             return dict(self._session_abort_result)
         if self._abort_in_progress:
@@ -413,17 +458,28 @@ class ManagedHomingMixin:
             axes = tuple(sorted(detail.get("axes", {}).keys()))
             source = detail.get("source")
             active_faults = self._collect_active_faults(detail.get("axes", {}))
+            self.note_xy_position_fault(active_faults)
             if active_faults:
                 fault_summary = self._format_fault_summary(active_faults)
         if fault_summary:
-            reason = "Motor protection fault aborted homing (%s)" % (
-                fault_summary,)
+            location = detail.get("location") or {}
+            reason = explain_homing_fault(
+                active_faults, "Motor protection fault aborted homing (%s)"
+                % (fault_summary,), where=location.get("where", ""))
         else:
             axis_text = ",".join(axes) if axes else (source or "unknown")
             reason = "Motor protection fault aborted homing (%s)" % (axis_text,)
         return self.request_homing_abort(
             reason=reason, detail=detail,
             abort_z_align=self._should_abort_z_align())
+
+    def _motor_reply_error(self, err):
+        # Lasting bus trouble still shuts the printer down, either while
+        # restoring motor protection or in the periodic protection check.
+        return self.printer.command_error(
+            "Homing stopped because a motor controller did not reply "
+            "correctly. Home again. If this repeats, turn the printer off "
+            "and on. (%s)" % (err,))
 
     def _start_managed_homing_session(self, requested_axes, z_align=False):
         blocker = self._lookup_motor_control().get_homing_fault_blocker()
@@ -447,9 +503,11 @@ class ManagedHomingMixin:
                 self.discard_debris_park()
             persistent = recovery.get("persistent_errors", {})
             if persistent:
-                reason = (
+                reason = explain_homing_fault(
+                    persistent,
                     "Persistent motor protection fault before homing (%s)"
-                    % (self._format_fault_summary(persistent),))
+                    % (self._format_fault_summary(persistent),),
+                    RECOVER_POWER)
                 self.request_homing_abort(
                     reason=reason,
                     detail={
@@ -461,10 +519,12 @@ class ManagedHomingMixin:
                     self.motor_fault_abort_reason or reason)
             self._enter_homing_stall_mode()
             return True
-        except Exception:
+        except Exception as err:
             if not self._session_aborted:
                 self.request_homing_abort(
                     "Could not prepare motors for homing", abort_z_align=False)
+            if isinstance(err, RuntimeError):
+                raise self._motor_reply_error(err) from err
             raise
 
     def _finish_managed_homing_session(self):
@@ -478,13 +538,17 @@ class ManagedHomingMixin:
                 data=11, timeout=MOTOR_COMMAND_TIMEOUT)
             self._check_homing_cancelled()
             persistent = self._collect_active_errors(protection)
+        except RuntimeError as err:
+            raise self._motor_reply_error(err) from err
         finally:
             self._restore_homing_stall_mode()
         self._check_homing_cancelled()
         if persistent:
-            reason = (
+            reason = explain_homing_fault(
+                persistent,
                 "Motor protection fault still active at homing end (%s)"
                 % (self._format_fault_summary(persistent),))
+            self.note_xy_position_fault(persistent)
             self.request_homing_abort(
                 reason=reason,
                 detail={

@@ -238,6 +238,9 @@ class Serial_485_Wrapper:
         self._session_callers = {}
         self._priority_callers = {}
         self._request_seq = 0
+        # A port reopen does not reset the controller or its pending reply.
+        self._blocked_cfs_masks = frozenset()
+        self._mask_resync = {}
         self._request_stop_error = None
         self._rx_cond = threading.Condition()
         self._rx_frames = deque()
@@ -792,6 +795,29 @@ class Serial_485_Wrapper:
                 self._request_session = None
                 self._active_request = None
 
+    def cfs_mask_blocked(self, address):
+        return address in self._blocked_cfs_masks
+
+    def _block_cfs_mask(self, address):
+        # Both selectors reply with the same address, opcode and one byte.
+        # No timeout or UART flush proves a late reply can no longer arrive.
+        self._mask_resync[address] = 0
+        self._blocked_cfs_masks |= {address}
+        _klog("CFS %d sensor reply uncertain. Sensor reads wait for newer "
+              "status replies.", address, level=logging.error)
+
+    def _note_status_reply(self, address, answered):
+        # A CFS answers in order. The first status reply may itself be a late
+        # one; the second was requested after the lost sensor read, so that
+        # reply can no longer follow it.
+        if address not in self._blocked_cfs_masks:
+            return
+        count = self._mask_resync.get(address, 0) + 1 if answered else 0
+        self._mask_resync[address] = count
+        if count >= 2:
+            self._blocked_cfs_masks -= {address}
+            _klog("CFS %d sensor replies verified again", address)
+
     def _process_request(self, pending):
         if pending.control == "begin":
             with self._request_cond:
@@ -811,6 +837,11 @@ class Serial_485_Wrapper:
             pending.response = True
             return
         request = pending.request
+        addr, func = request["addr"], request["func"]
+        sensor = 1 <= addr <= 4 and func == 0x08
+        # Check in the worker, including requests queued before a timeout.
+        if self.cfs_mask_blocked(addr) and func in (0x08, 0x0d):
+            return
         for attempt in range(1, pending.attempts + 1):
             with self._tx_lock:
                 self._ensure_connected()
@@ -820,6 +851,8 @@ class Serial_485_Wrapper:
                     self._write_frame(request["wire"])
                 except Exception:
                     self._stats["send_errors"] += 1
+                    if sensor:
+                        self._block_cfs_mask(addr)
                     _klog(
                         "tx failure id=%d addr=0x%02x func=0x%02x",
                         pending.req_id, request["addr"], request["func"],
@@ -827,8 +860,21 @@ class Serial_485_Wrapper:
                     self._disconnect("send_error")
                     raise
 
-                response = self._wait_for_response(
-                    request["addr"], request["func"], pending.timeout)
+                try:
+                    response = self._wait_for_response(
+                        addr, func, pending.timeout)
+                except Exception:
+                    if sensor:
+                        self._block_cfs_mask(addr)
+                    raise
+                if sensor and (response is None or (
+                        response[3] == 0 and
+                        (len(response) != 7 or response[5] & 0xf0))):
+                    self._block_cfs_mask(addr)
+                    if response is None:
+                        return  # An explicit retry is also ambiguous.
+                if 1 <= addr <= 4 and func == 0x0a:
+                    self._note_status_reply(addr, response is not None)
                 if response is not None:
                     pending.response = response
                     return
@@ -929,6 +975,7 @@ class Serial_485_Wrapper:
             "unmatched": self._stats["rx_unmatched"],
             "stale_dropped": self._stats["rx_stale_dropped"],
             "timeouts": self._stats["timeouts"],
+            "blocked_cfs_masks": sorted(self._blocked_cfs_masks),
             "send_errors": self._stats["send_errors"],
             "reader_errors": self._stats["reader_errors"],
         }

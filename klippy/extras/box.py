@@ -18,7 +18,7 @@ import os
 import random
 import threading
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 from extras import box_protocol
@@ -38,6 +38,7 @@ from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
 from extras.box_api import APIError, CFSAPI
 from extras.filament_catalog import FilamentCatalog
 from extras.motion_limits import saved_motion, set_service_motion
+from extras.nozzle_brush import NozzleBrush
 
 SLOTS_PER_BOX = box_protocol.SLOTS_PER_BOX
 EXTERNAL_PROFILE_KEY = "external"
@@ -45,7 +46,7 @@ EXTERNAL_PROFILE_KEY = "external"
 # docs/box-status-api.md in the firmware repo). API_VERSION changes only on a
 # break clients must handle; API_REVISION on every additive schema change.
 API_VERSION = 1
-API_REVISION = 6
+API_REVISION = 7
 # A BOX_PRINT_MAP map is dropped if no print file loads within this time.
 NEXT_PRINT_MAP_TIMEOUT = 600.0
 SAFE_WIDGET_COMMANDS = frozenset((
@@ -86,6 +87,11 @@ SNAPPED_STATUS = "FILAMENT_SNAPPED"
 # unknown until it clears, so loads and unloads are refused.
 PATH_CONFLICT_STATUS = "PATH_CONFLICT"
 PATH_CONFLICT_TITLE = "Filament in more than one hub lane"
+UNSUPPORTED_STATUS = "UNSUPPORTED_STATUS"
+UNSUPPORTED_MESSAGE = (
+    "CFS unit %d returned a four-byte status without a hub lane mask. "
+    "Check CFS firmware compatibility before using this unit."
+)
 # A CFS reply the poll could not use, though the box answered.
 _DRAINING = object()
 STATE_TIMEOUT = 5.0
@@ -97,12 +103,19 @@ LOAD_TIMEOUT = 45.0
 STAGE5_POLL = 0.1
 PATH_RETRACT_TIMEOUT = 45.0
 BUFFER_RETRACT_TIMEOUT = 7.0
+# 113 abandons a refill after 100 polls of 100 ms.
+LEGACY_REFILL_TIMEOUT = 11.0
+LEGACY_PURGE_MOVES = 13
 
 UNLOAD_RETRACT_MM = 25.0
 UNLOAD_CLEAR_MIN_MM = 50.0
 UNLOAD_RETRY_MM = 25.0
 UNLOAD_RETRIES = 3
 ENCODER_CLEAR_MM = 20.0
+# BOX_RELEASE gives up after this many CFS pulls of about 5 seconds each, or
+# after two in a row that move the odometer less than RELEASE_STILL_MM.
+RELEASE_PULLS = 5
+RELEASE_STILL_MM = 1.0
 
 # The CFS refills the buffer in ~25-30mm chunks, so any single refill moves
 # the encoder past this and proves filament is flowing.
@@ -112,6 +125,9 @@ CLOG_ENCODER_RESET_MM = 18.0
 # end has left the CFS, so only the extruder can move it. The saved setting
 # names its slot until the printhead sensor clears.
 TAIL_SETTING = "tail"
+# Set while a cut has started and its return was not seen. It outlives a
+# restart, because a firmware crash can stop the cutter partway.
+CUT_SETTING = "cut_unfinished"
 # The CFS stops a feed at 3000 mm, so no load path or tail is longer.
 TAIL_MAX_MM = 3000.0
 # What each CFS fed on its recent clean loads, in mm: the length of its load
@@ -174,6 +190,10 @@ CUT_LIMIT_SCV = 10
 CUT_RETURN_WAIT = 3.0
 CUT_RETRY_SETTLE = 0.15
 CUT_POST_RETRACT_MM = 3.0
+# Most strokes in one cut, repeated strikes and lever retries together.
+CUT_MAX_STROKES = 3
+# Saved number of cuts started, for judging blade wear.
+CUT_COUNT_SETTING = "cut_count"
 
 SPOOLMAN_PROXY_URL = "http://127.0.0.1:7125/server/spoolman/proxy"
 SPOOLMAN_TIMEOUT = 2.0
@@ -772,8 +792,14 @@ class Box:
         self.pre_cut_x = config.getfloat("pre_cut_pos_x", 10.0)
         self.cut_x = config.getfloat("cut_pos_x", None)
         self.cut_y = config.getfloat("cut_pos_y", 200.0)
+        self.cutting = False
         self.cut_velocity = config.getfloat("cut_velocity", 30000.0, above=0.0)
         self.cut_accel = config.getfloat("cut_accel", 7500.0, above=0.0)
+        self.cut_strikes = config.getint(
+            "cut_strikes", 1, minval=1, maxval=CUT_MAX_STROKES)
+        # Strikes made at one spot by the last cut, without lever retries.
+        self.cut_strikes_made = 0
+        self.cut_strokes_made = 0
         self.retract_velocity = config.getfloat(
             "retract_velocity", 3000.0, above=0.0
         )
@@ -842,6 +868,13 @@ class Box:
         self.box_replies = None  # until the first poll; then address -> reply
         self.box_last = {}
         self.box_misses = {}
+        self.unsupported_status = set()
+        self.cut_edges = 0
+        self.legacy_prime_started = False
+        self.legacy_primed = None
+        self.legacy_loaded = None
+        self.legacy_attempted = False
+        self._pending_reader_policy = set()
         # Filament at more than one hub lane: (addresses, message) or None.
         self.path_conflict = None
         # Failing poll steps: key -> the error last logged for it.
@@ -946,6 +979,8 @@ class Box:
             self.printer.register_event_handler(
                 event, self._cancel_finish_unload)
 
+        self.brush = NozzleBrush(self, config)
+        self.printer.add_object("nozzle_brush", self.brush)
         self.api = CFSAPI(self)
 
     # ------------------------------------------------------------------
@@ -990,9 +1025,30 @@ class Box:
                 self.cmd_unload,
                 "Fully unload the active filament",
             ),
+            (
+                "BOX_RELEASE",
+                self.cmd_release,
+                "Let go of filament that will not unload, to pull it by hand",
+            ),
             ("BOX_CONFIRM_EXTERNAL", self.cmd_confirm_external,
              "Confirm the loaded external filament matches its slot profile"),
             ("BOX_DEBUG", self.cmd_debug, "Show complete box diagnostics"),
+            ("BOX_LEGACY_VERIFY_RETURN", self.cmd_legacy_verify_return,
+             "Confirm a visibly clear 113 return without motor commands"),
+            ("BOX_LEGACY_RETURN", self.cmd_legacy_return,
+             "Return a pending 113 feed with a clear printhead"),
+            ("BOX_LEGACY_PRIME", self.cmd_legacy_prime,
+             "Supervised 113 ABS flow check at the chute"),
+            ("BOX_LEGACY_RELEASE", self.cmd_legacy_release,
+             "Cut and release a verified 113 prime"),
+            ("BOX_LEGACY_CHECK", self.cmd_legacy_check,
+             "Verify a single 113 controller and its filament path"),
+            ("BOX_LEGACY_LOAD", self.cmd_legacy_load,
+             "Feed from a verified 113 unit to the printhead sensor"),
+            ("BOX_LEGACY_UNLOAD", self.cmd_legacy_unload,
+             "Return a verified 113 test load after nozzle heat"),
+            ("BOX_QUERY_HUB", self.cmd_query_hub,
+             "Sample downstream sensors on a single four-byte CFS"),
             (
                 "BOX_BUFFER_RETRACT",
                 self.cmd_buffer_retract,
@@ -1172,7 +1228,25 @@ class Box:
             for address in sorted(self.box_ids)
         }
         self.drivers_ready = False
-        self._initialize_rfid()
+        self._pending_reader_policy = set(self.drivers)
+        settled = True
+        if self.drivers:
+            # Use normal polling so queued slot events and faults are handled.
+            try:
+                self.read_live_state(
+                    include_topology=False, strict=False, startup=True)
+            except StaleBoxRead as exc:
+                # Set up the readers from the poll, without startup scans.
+                settled = False
+                _klog("startup status read: %s", exc, level=logging.warning)
+            if (generation != self._connection_generation
+                    or self.printer.is_shutdown()):
+                return
+        if settled:
+            self._initialize_rfid()
+        else:
+            self.rfid_identified.clear()
+            self.rfid_percent.clear()
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
             return
@@ -1402,6 +1476,9 @@ class Box:
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
         self.serial = None
+        self._pending_reader_policy.clear()
+        for driver in self.drivers.values():
+            driver.invalidate_status()
         self.rfid_busy.clear()
         self.rfid_forced = ()
         # Nothing is polled after this; report no data rather than the last.
@@ -1409,6 +1486,7 @@ class Box:
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.box_replies = {}
         self.box_last.clear()
+        self.unsupported_status.clear()
         self.box_misses = {address: OFFLINE_POLLS for address in self.drivers}
         self.snapped = None
         self.path_conflict = None
@@ -1520,6 +1598,7 @@ class Box:
             "runout": None,
             "runout_swap_enabled": False,
             "unload_after_print_enabled": False,
+            "cut_unfinished": False,
             "rfid_insert_reading_enabled": False,
             "rfid_startup_reading_enabled": False,
             "filament_detected": None,
@@ -1548,6 +1627,7 @@ class Box:
         snap = self.snapshot
         physical = self._slot_statuses(snap)
         slots = physical + [self._external_status(snap)]
+        unsupported = self.unsupported_status and not self.box_replies
         return {
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
@@ -1561,9 +1641,13 @@ class Box:
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
             "humidity_pct": snap.humidity_pct,
-            "status": box_protocol.status_name(snap.relay_status_code),
+            "status": (
+                UNSUPPORTED_STATUS if unsupported
+                else box_protocol.status_name(snap.relay_status_code)
+            ),
             "status_code": snap.relay_status_code,
-            "state": box_protocol.state_name(snap.relay_state_code),
+            "state": ("UNKNOWN" if unsupported
+                      else box_protocol.state_name(snap.relay_state_code)),
             "state_code": snap.relay_state_code,
             "loaded_slot": snap.loaded_slot,
             "slots": slots,
@@ -1572,6 +1656,7 @@ class Box:
             "runout": self._runout_status(physical, snap),
             "runout_swap_enabled": self.runout_swap_enabled,
             "unload_after_print_enabled": self.unload_after_print_enabled,
+            "cut_unfinished": self.cut_unfinished,
             "rfid_insert_reading_enabled": self.rfid_insert_reading_enabled,
             "rfid_startup_reading_enabled": self.rfid_startup_reading_enabled,
             "filament_detected": snap.filament_detected,
@@ -1593,6 +1678,7 @@ class Box:
         boxes = []
         for address in sorted(self.drivers):
             online = self._box_online(address)
+            unsupported = address in self.unsupported_status
             reply = self.box_last.get(address) if online else None
             status_code = reply.status if reply else None
             state_code = reply.box_state if reply else None
@@ -1605,15 +1691,35 @@ class Box:
                 ],
                 "temp_c": reply.temp_c if reply else None,
                 "humidity_pct": reply.humidity_pct if reply else None,
-                "status": box_protocol.status_name(status_code),
+                "status": (
+                    UNSUPPORTED_STATUS if unsupported
+                    else box_protocol.status_name(status_code)
+                ),
                 "status_code": status_code,
-                "state": box_protocol.state_name(state_code),
+                "state": ("UNKNOWN" if unsupported
+                          else box_protocol.state_name(state_code)),
                 "state_code": state_code,
                 "fault": self._fault_status(address),
             })
         return boxes
 
     def _fault_status(self, address):
+        if self.drivers[address].mask_blocked is True:
+            return {
+                "category": "fatal",
+                "status": "SENSOR_REPLY_UNCERTAIN",
+                "status_code": None,
+                "title": "CFS sensor reply uncertain",
+                "message": "Restart the printer and CFS together before use.",
+            }
+        if address in self.unsupported_status:
+            return {
+                "category": "fatal",
+                "status": UNSUPPORTED_STATUS,
+                "status_code": None,
+                "title": "Unsupported CFS status format",
+                "message": UNSUPPORTED_MESSAGE % address,
+            }
         snapped = self.snapped
         if snapped is not None and self._address_slot(snapped)[0] == address:
             title, message = self._snapped_text(snapped)
@@ -2295,9 +2401,9 @@ class Box:
             # Any other exception from a G-code handler shuts Klipper down.
             raise error("[CFS]: Unable to start %s: %s" % (filename, exc))
 
-    def _require_manual_filament_operation(self, gcmd):
+    def _require_manual_filament_operation(self, gcmd, needs_cfs=True):
         try:
-            self.api.require_manual_operation()
+            self.api.require_manual_operation(needs_cfs)
             if self.api.active is not None:
                 raise APIError("busy", "A CFS request is already in progress")
         except APIError as exc:
@@ -2345,7 +2451,13 @@ class Box:
             raise gcmd.error("[CFS]: BOX_UNLOAD no longer accepts SLOT")
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))
         cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
-        self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
+        with self._strikes_override(gcmd):
+            self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
+
+    def cmd_release(self, gcmd):
+        self._require_manual_filament_operation(gcmd, needs_cfs=False)
+        cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
+        self.change_engine.release(gcmd, cfs_only=cfs_only)
 
     def cmd_confirm_external(self, gcmd):
         if self.change_engine._is_print_active():
@@ -2511,6 +2623,10 @@ class Box:
         self.printer.lookup_object("toolhead").wait_moves()
 
     def cmd_cut(self, gcmd):
+        if gcmd.get_int("STRIKES", None) is not None:
+            raise gcmd.error(
+                "[CFS]: BOX_CUT does not take STRIKES. Use BOX_UNLOAD "
+                "STRIKES=<1-3>, or set cut_strikes in [box]")
         try:
             self.cut_filament(force=bool(gcmd.get_int("FORCE", 0)))
         except Exception as exc:
@@ -2705,7 +2821,14 @@ class Box:
             "Unload after print %s" % ("enabled" if enabled else "disabled"),
         )
 
+    def _readers_ready(self):
+        # Controllers share the filament path. Never enable an insertion
+        # policy while any controller has an unknown status format.
+        return all(driver.reader_ready for driver in self.drivers.values())
+
     def _set_rfid_policy(self, address, driver, enabled):
+        if not self._readers_ready():
+            raise BoxError("Verify status on every CFS before configuring RFID")
         context = "box %d RFID insertion policy" % address
         reply = driver.set_rfid_insert_reading(enabled, timeout=1.0)
         if reply is None:
@@ -2863,6 +2986,8 @@ class Box:
         generation = self._connection_generation
         self.rfid_identified.clear()
         self.rfid_percent.clear()
+        if not self._readers_ready():
+            return
         reading = self.rfid_startup_reading_enabled
         startup_masks = {}
         clear = True
@@ -2872,6 +2997,7 @@ class Box:
                 if generation != self._connection_generation:
                     return
                 if reading:
+                    clear = clear and driver.scan_ready
                     hub = self._require_reply(
                         driver.query_hub_mask(timeout=0.5),
                         "box %d hub query" % address,
@@ -2926,6 +3052,7 @@ class Box:
         At startup and when a box reconnects. Returns the inlet mask.
         """
         generation = self._connection_generation
+        self._pending_reader_policy.discard(address)
         self._set_rfid_policy(address, driver, self.rfid_insert_reading_enabled)
         if generation != self._connection_generation:
             raise BoxError("CFS connection changed during RFID initialization")
@@ -2939,6 +3066,19 @@ class Box:
         self.rfid_presence[address] = local_mask
         self._restore_rfid_percentages(address, local_mask)
         return local_mask
+
+    def _apply_pending_reader_policy(self):
+        # Never replay startup scans after recovery or a controller restart.
+        if not self._pending_reader_policy or not self._readers_ready():
+            return
+        for address in sorted(self._pending_reader_policy):
+            driver = self.drivers.get(address)
+            if driver is None or not driver.reader_ready:
+                continue
+            if not self.drivers_ready or self.operation_depth:
+                return
+            self._contained("box %d reader setup" % address,
+                            self._initialize_box_rfid, address, driver)
 
     def _restore_rfid_percentages(self, address, present):
         # Publish the last reading without trusting the controller's cache
@@ -3442,6 +3582,8 @@ class Box:
     def _force_rfid_results(
         self, address, driver, mask, reason, on_result=None, validate=None
     ):
+        if not self._readers_ready():
+            raise BoxError("Verify status on every CFS before scanning RFID")
         selected = tuple(
             local for local in range(SLOTS_PER_BOX) if mask & (1 << local)
         )
@@ -3717,6 +3859,484 @@ class Box:
     # User-facing diagnostics
     # ------------------------------------------------------------------
 
+    def _hub_context(self, gcmd, driver):
+        self._require_manual_filament_operation(gcmd)
+        self._print_idle(gcmd)
+        address = driver.address
+        uid = self.box_ids.get(address)
+        if (len(self.drivers) != 1 or self.drivers.get(address) is not driver
+                or not uid or self.box_misses.get(address, 0)
+                or not (self.unsupported_status == {address}
+                        or driver.legacy)
+                or self.tracking_owner is not None or self._homing()):
+            raise BoxError("Need one idle CFS returning four-byte status")
+        if (not callable(getattr(driver.serial, "cfs_mask_blocked", None))
+                or driver.mask_blocked):
+            raise BoxError("Cannot verify sensor replies")
+        detected, error = self.get_filament_sensor_state()
+        if error is not None or detected is None:
+            raise BoxError("Printhead filament sensor unavailable")
+        bus = driver.serial.get_status(self.reactor.monotonic())
+        if not bus["connected"]:
+            raise BoxError("CFS serial port disconnected")
+        return self._connection_generation, uid, detected, bus["connects"]
+
+    def _sample_hub(self, gcmd, driver):
+        # Keep both reads together. A mask is never a replacement for
+        # the missing status bytes in a load or tracking operation.
+        before = self._hub_context(gcmd, driver)
+        snapshot = self.snapshot
+        deadline = self.reactor.monotonic() + 1.
+        samples = []
+
+        def remaining():
+            if (self._hub_context(gcmd, driver) != before
+                    or self.snapshot is not snapshot):
+                raise BoxError("CFS state changed during hub query")
+            left = deadline - self.reactor.monotonic()
+            if left <= 0.:
+                raise BoxError("CFS hub sample expired")
+            return left
+
+        with driver.load_session() as session:
+            for _ in range(2):
+                reply = session.query_hub_mask(timeout=min(.5, remaining()))
+                self._require_reply(reply, "hub query")
+                samples.append(reply.value)
+        remaining()
+        if samples[0] != samples[1]:
+            raise BoxError("CFS hub readings changed during the query")
+        return samples[0], before[2]
+
+    def cmd_query_hub(self, gcmd):
+        if len(self.drivers) != 1:
+            raise gcmd.error("[CFS]: Need a single CFS for the hub query")
+        driver = next(iter(self.drivers.values()))
+        try:
+            mask, detected = self._sample_hub(gcmd, driver)
+        except (RuntimeError, box_protocol.ProtocolError, OSError) as exc:
+            raise gcmd.error("[CFS]: Hub query failed: %s" % exc)
+        lane = {0: "none", 1: "A", 2: "B", 4: "C", 8: "D"}.get(
+            mask, "conflict")
+        self._info(
+            gcmd, "unit=%d hub=0x%02x lane=%s printhead=%s (diagnostic only)"
+            % (driver.address, mask, lane, detected)
+        )
+
+    def _legacy_identity(self, driver):
+        bus = self.serial.get_status(self.reactor.monotonic())
+        if (not self.drivers_ready or self.drivers != {1: driver}
+                or not self.box_ids.get(1) or self.box_misses.get(1, 0)
+                or not (self.unsupported_status == {1} or driver.legacy)
+                or self.tracking_owner is not None or self._homing()
+                or self.rfid_insert_reading_enabled
+                or self.rfid_startup_reading_enabled
+                or self.rfid_pending or self.rfid_busy or self.rfid_forced
+                or not bus["connected"] or not bus["request_worker_alive"]
+                or bus["blocked_cfs_masks"] or self.printer.is_shutdown()
+                or self.change_engine._is_print_active()
+                or self.change_engine._is_print_paused()):
+            raise BoxError("Need one idle, guarded unit with RFID disabled")
+        return (self._connection_generation, self.box_ids[1], driver,
+                bus["connects"], bus["timeouts"], bus["crc_errors"],
+                bus["unmatched"], bus["stale_dropped"], self.fault_generation)
+
+    def _legacy_sample(self, driver, partial=False):
+        # Do not reuse inlet or hub readings from background polling.
+        identity = self._legacy_identity(driver)
+        deadline = self.reactor.monotonic() + 1.5
+        head = self._legacy_nozzle()
+        with driver.load_session() as sensor:
+            sensor.check_legacy_version()
+            sensor.query_legacy_idle()
+            values = []
+            for read in (sensor.query_slot_mask, sensor.query_hub_mask,
+                         sensor.query_hub_mask, sensor.query_slot_mask,
+                         sensor.query_buffer):
+                if self.reactor.monotonic() >= deadline:
+                    raise BoxError("CFS sensor sample expired")
+                reply = self._require_reply(read(timeout=.25), "sensor")
+                values.append(reply.value)
+            temp, humidity = sensor.query_legacy_idle()
+        inlet, hub, hub_end, inlet_end, buffer = values
+        if (identity != self._legacy_identity(driver)
+                or self.reactor.monotonic() >= deadline
+                or self._legacy_nozzle() != head
+                or inlet != inlet_end or hub != hub_end):
+            raise BoxError("CFS readings changed during the sample")
+        if buffer not in (0, 1, 2):
+            raise BoxError("Invalid buffer reading")
+        slot = self._local_from_mask(hub)
+        if (hub and not hub & inlet) or (head and not hub):
+            raise BoxError("Inlet, hub and printhead disagree")
+        if hub and not head and not partial:
+            raise BoxError("Inlet, hub and printhead disagree")
+        return BoxSnapshot(
+            data_ready=True, loaded_slot=slot, loaded_mask=hub,
+            slot_mask=inlet, filament_detected=head, buffer_state=buffer,
+            path_box=1 if hub else None, temp_c=temp, humidity_pct=humidity,
+            state_code=box_protocol.BOX_STATE_IDLE,
+            status_code=box_protocol.STATUS_OK)
+
+    def _legacy_nozzle(self):
+        sensor = self._filament_sensor()
+        if sensor is not None:
+            state = sensor.get_status(self.reactor.monotonic())
+            if type(state.get("filament_detected")) is bool:
+                return state["filament_detected"]
+        raise BoxError("Missing printhead sensor reading")
+
+    def _legacy_path(self, slot, loaded):
+        driver = self.drivers[1]
+        live = self._legacy_sample(driver)
+        if not live.slot_mask & (1 << slot):
+            raise BoxError("Selected inlet is empty")
+        if live.loaded_slot != (slot if loaded else -1):
+            raise BoxError("Unexpected CFS path for the selected slot")
+        return live
+
+    def _legacy_pull_check(self, driver, slot, head=False):
+        before = self._legacy_identity(driver)
+        with driver.load_session() as sensor:
+            for _ in range(2):
+                hub = self._require_reply(
+                    sensor.query_hub_mask(timeout=.25), "return lane")
+                inlet = self._require_reply(
+                    sensor.query_slot_mask(timeout=.25), "return inlet")
+                if hub.value != 1 << slot or not inlet.value & hub.value:
+                    raise BoxError("Lost selected lane before return")
+        if (self._legacy_identity(driver) != before
+                or self._legacy_nozzle() is not head):
+            raise BoxError("Path changed before return")
+
+    def cmd_legacy_verify_return(self, gcmd):
+        if not gcmd.get_int("TUBE_CLEAR", 0, minval=0, maxval=1):
+            raise gcmd.error("[CFS]: Inspect the tube before confirming")
+        self._legacy_command(gcmd, "verify_return")
+
+    def _legacy_confirm_return(self, driver, slot):
+        # Only repeat sensor checks after a pull, never the motor command.
+        if not self.hotend_feed_pending(slot) or self.legacy_loaded:
+            raise BoxError("No matching partial feed")
+        identity = self._legacy_identity(driver)
+        for attempt in range(4):
+            if attempt:
+                self.reactor.pause(self.reactor.monotonic() + .25)
+            try:
+                first = self._legacy_path(slot, False)
+                self.reactor.pause(self.reactor.monotonic() + .15)
+                second = self._legacy_path(slot, False)
+            except box_protocol.LegacySettling:
+                if attempt == 3:
+                    raise
+                continue
+            if (identity != self._legacy_identity(driver)
+                    or first.slot_mask != second.slot_mask
+                    or 1 in (first.buffer_state, second.buffer_state)):
+                raise BoxError("Return not verified")
+            self.clear_hotend_feed_pending(slot)
+            self.legacy_attempted = False
+            return
+
+    def cmd_legacy_return(self, gcmd):
+        self._legacy_command(gcmd, "return")
+
+    def _legacy_return(self, gcmd, driver, slot):
+        # A failed feed may end in a PTFE tube before sensor arrival.
+        # Never pull a dark inlet, a different lane or a detected nozzle.
+        # UNGRIPPED=1 is the operator's assertion that the extruder has not
+        # turned since the feed, so the tip rests on the switch above the
+        # gears. The switch itself cannot tell a resting tip from a held one.
+        head = bool(gcmd.get_int("UNGRIPPED", 0, minval=0, maxval=1))
+        if self.legacy_attempted or not self.hotend_feed_pending(slot):
+            raise BoxError("Need a pending feed and a fresh controller")
+        generation = self.fault_generation
+        identity = self._legacy_identity(driver)
+        for _ in range(2):
+            state = self._legacy_sample(driver, partial=True)
+            if (state.filament_detected is not head
+                    or state.loaded_mask != 1 << slot
+                    or not state.slot_mask & (1 << slot)
+                    or state.buffer_state == 1):
+                raise BoxError("Cannot verify a single partial feed")
+        self.check_operation_abort(generation)
+        if identity != self._legacy_identity(driver):
+            raise BoxError("CFS changed before return")
+        self.legacy_attempted = True
+        self._set_tracking(driver, 1, None, "idle before return")
+        with (self.printhead_sensor_off("restore") if head
+              else nullcontext()):
+            self._legacy_pull_check(driver, slot, head)
+            self.check_operation_abort(generation)
+            self._require_reply(
+                driver.unload_path(slot, timeout=PATH_RETRACT_TIMEOUT),
+                "partial feed return")
+            self.check_operation_abort(generation)
+            self._legacy_confirm_return(driver, slot)
+        self._info(gcmd, "Verified 113 return of slot %s" % "ABCD"[slot])
+
+    def cmd_legacy_prime(self, gcmd):
+        self._legacy_command(gcmd, "prime")
+
+    def cmd_legacy_release(self, gcmd):
+        with self._strikes_override(gcmd):
+            self._legacy_command(gcmd, "release")
+
+    def _legacy_hot(self):
+        heater = self.printer.lookup_object("extruder").get_heater()
+        temp, target = heater.get_temp(self.reactor.monotonic())
+        if (not self._extruder_can_move() or target != 245
+                or not 240 <= temp <= 251):
+            raise BoxError("Need stable ABS service temperature")
+        toolhead = self.printer.lookup_object("toolhead")
+        status = toolhead.get_status(self.reactor.monotonic())
+        x, y = self._zone().service_position()[:2]
+        if (not set("xy").issubset(status["homed_axes"])
+                or abs(x - self.wastebin_x) > .1
+                or abs(y - self.wastebin_y) > .1):
+            raise BoxError("Park at the waste chute first")
+
+    def _legacy_wheel(self, driver):
+        value = self._encoder(driver)
+        if value is None or not math.isfinite(value):
+            raise BoxError("No valid CFS odometer")
+        return value
+
+    def _legacy_buffer(self, driver):
+        reply = self._require_reply(driver.query_buffer(timeout=.3), "buffer")
+        if reply.value not in (0, 1, 2):
+            raise BoxError("Conflicting buffer sensors")
+        return reply.value
+
+    def _legacy_watch(self, driver, key):
+        identity, slot = key
+        self.check_operation_abort(identity[-1])
+        self._legacy_hot()
+        if (self._legacy_identity(driver) != identity
+                or not self.hotend_feed_pending(slot)):
+            raise BoxError("CFS changed during service")
+        hub = self._require_reply(driver.query_hub_mask(timeout=.25), "hub")
+        inlet = self._require_reply(
+            driver.query_slot_mask(timeout=.25), "inlet")
+        if hub.value != 1 << slot or not inlet.value & hub.value:
+            raise BoxError("Lost selected filament during service")
+
+    def _legacy_supply(self, driver, key):
+        # In PRINT, 113 starts the hub when the buffer runs free and allows
+        # one refill 10 s. A middle reading is normal. Stopping tracking
+        # sooner cancels a refill that is still running.
+        deadline = self.reactor.monotonic() + LEGACY_REFILL_TIMEOUT
+        while True:
+            self._legacy_watch(driver, key)
+            if not self._legacy_nozzle():
+                raise BoxError("Filament left the printhead")
+            if self._legacy_buffer(driver) != 2:
+                return
+            if self.reactor.monotonic() >= deadline:
+                raise BoxError("CFS did not refill the free buffer")
+            self.reactor.pause(self.reactor.monotonic() + .2)
+
+    def _legacy_engage(self, driver, key):
+        # Stock order: the extruder draws the tip in, then the CFS pushes
+        # 3 mm behind it. A buffer that stays full means nothing was drawn.
+        slot = key[1]
+        for _ in range(2):
+            self._legacy_watch(driver, key)
+            self.change_engine._relative_extrude("legacy_prime", 9., 180.)
+            self.reactor.pause(self.reactor.monotonic() + 1.)
+            self._require_reply(
+                driver.load_stage(slot, 7, timeout=2.), "load stage 7")
+            self.reactor.pause(self.reactor.monotonic() + .5)
+            if self._legacy_buffer(driver) != 1:
+                return
+        raise BoxError("Extruder did not draw the filament")
+
+    def _legacy_settled(self, slot, loaded):
+        for attempt in range(4):
+            try:
+                return self._legacy_path(slot, loaded)
+            except box_protocol.LegacySettling:
+                if attempt == 3:
+                    raise
+                self.reactor.pause(self.reactor.monotonic() + .25)
+
+    def _legacy_prime(self, gcmd, driver, key):
+        identity, slot = key
+        if self.legacy_primed:
+            raise BoxError("Already primed")
+        if not self.hotend_feed_pending(slot):
+            raise BoxError("Not the pending feed")
+        self._legacy_hot()
+        if self.cut_x is None or not self.get_cut_sensor_state():
+            raise BoxError("Cutter not ready")
+        self._legacy_path(slot, True)
+        self.legacy_prime_started = True
+        self.legacy_loaded = None
+        start = self._legacy_wheel(driver)
+        self._legacy_engage(driver, key)
+        try:
+            self._require_reply(
+                driver.set_tracking(slot, timeout=1.), "enable 113 feed")
+            fed = self._legacy_purge(driver, key, start)
+        finally:
+            self._require_reply(
+                driver.set_tracking(None, timeout=1.), "stop 113 feed")
+        self._legacy_settled(slot, True)
+        if self._legacy_identity(driver) != identity:
+            raise BoxError("CFS changed during prime")
+        self.legacy_primed = key
+        self._info(gcmd, "113 prime complete. CFS fed %.0f mm while "
+                   "extruding." % fed)
+
+    def _legacy_purge(self, driver, key, start):
+        # The buffer spans about 40 mm between refills, so compare totals
+        # loosely. The path from the switch to the nozzle must be exceeded
+        # by what the CFS wheel measured, not by the commanded extrusion.
+        total = 0
+        for _ in range(LEGACY_PURGE_MOVES):
+            self._legacy_supply(driver, key)
+            self.change_engine._relative_extrude("legacy_prime", 10., 300.)
+            total += 10
+            fed = start - self._legacy_wheel(driver)
+            _klog("113 prime E=%d wheel=%.2f buffer=%d",
+                  total, fed, self._legacy_buffer(driver))
+            if fed < -1. or total - fed > 70. or fed > total + 70.:
+                raise BoxError("CFS feed does not follow the extruder")
+        self._legacy_supply(driver, key)
+        fed = start - self._legacy_wheel(driver)
+        if fed <= self.change_engine.hotend_feed_length:
+            raise BoxError("CFS fed only %.0f mm" % fed)
+        return fed
+
+    def _legacy_release(self, gcmd, driver, key):
+        identity, slot = key
+        # A failed prime may already have drawn the tip into the gears, so
+        # it can be released too. The gear check below decides, not the flow.
+        if not self.legacy_prime_started or not self.hotend_feed_pending(slot):
+            raise BoxError("Need a prime of this slot first")
+        self._legacy_hot()
+        self._legacy_path(slot, True)
+        self._legacy_watch(driver, key)
+        if self.cut_x is None or not self.get_cut_sensor_state():
+            raise BoxError("Cutter not ready")
+        self.legacy_primed = None
+        self.legacy_attempted = True
+        with self.printhead_sensor_off():
+            edges = self.cut_edges
+            # Away and back once per strike.
+            if (not self.cut_filament() or not self.get_cut_sensor_state()
+                    or self.cut_edges - edges != 2 * self.cut_strikes_made):
+                raise BoxError("Cut and return not verified")
+            self.move_to_wastebin()
+            self._legacy_watch(driver, key)
+            self._set_tracking(driver, 1, None, "idle before release")
+            self._legacy_assist(driver, key)
+            self._legacy_watch(driver, key)
+            if (not self.get_cut_sensor_state()
+                    or self._legacy_buffer(driver) != 2):
+                raise BoxError("Cutter or buffer changed before return")
+            self.check_operation_abort(identity[-1])
+            self._require_reply(
+                driver.unload_path(slot, timeout=PATH_RETRACT_TIMEOUT),
+                "113 return")
+            self.check_operation_abort(identity[-1])
+            self._legacy_confirm_return(driver, slot)
+        self.legacy_attempted = self.legacy_prime_started = False
+        self._info(gcmd, "Verified 113 unload of slot %s" % "ABCD"[slot])
+
+    def _legacy_assist(self, driver, key):
+        slot = key[1]
+        self._buffer_retract(driver, "before release", slot)
+        if self._legacy_buffer(driver) != 2:
+            raise BoxError("Buffer not free")
+        previous = self._legacy_wheel(driver)
+        # Stock retracts 10 mm three times. The gears have let go once a
+        # stroke no longer pushes filament toward the CFS.
+        moved, still = False, 0
+        for _ in range(6):
+            self._legacy_watch(driver, key)
+            self.change_engine._relative_extrude("legacy_release", -10., 360.)
+            self.reactor.pause(self.reactor.monotonic() + .2)
+            buffered = self._legacy_buffer(driver)
+            self._buffer_retract(driver, "after release", slot)
+            current = self._legacy_wheel(driver)
+            delta = current - previous
+            _klog("113 release wheel=%.2f buffer=%d", delta, buffered)
+            if self._legacy_buffer(driver) != 2 or not -1. <= delta <= 20.:
+                raise BoxError("Unexpected return movement")
+            still = still + 1 if buffered == 2 and abs(delta) < 1. else 0
+            moved |= delta > 3.
+            previous = current
+            if not self._legacy_nozzle() or still >= (1 if moved else 3):
+                return
+        raise BoxError("Gear release unverified. No long pull.")
+
+    def cmd_legacy_check(self, gcmd):
+        self._legacy_command(gcmd, "check")
+
+    def cmd_legacy_load(self, gcmd):
+        self._legacy_command(gcmd, "load")
+
+    def cmd_legacy_unload(self, gcmd):
+        self._legacy_command(gcmd, "unload")
+
+    def _legacy_command(self, gcmd, action):
+        self._require_manual_filament_operation(gcmd)
+        self._print_idle(gcmd)
+        if set(self.drivers) != {1}:
+            raise gcmd.error("[CFS]: Need exactly one CFS at address 1")
+        slot = gcmd.get_int("SLOT", minval=0, maxval=3)
+        try:
+            with self._operation():
+                self._legacy_run(gcmd, slot, action)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise gcmd.error("[CFS]: Legacy %s failed: %s" % (action, exc))
+
+    def _legacy_run(self, gcmd, slot, action):
+        driver = self.drivers[1]
+        key = self._legacy_identity(driver), slot
+        if action == "prime":
+            return self._legacy_prime(gcmd, driver, key)
+        if action == "release":
+            return self._legacy_release(gcmd, driver, key)
+        if action == "verify_return":
+            self._legacy_confirm_return(driver, slot)
+            self._info(gcmd, "Confirmed clear 113 path without motion")
+            return
+        if action == "return":
+            return self._legacy_return(gcmd, driver, slot)
+        if action == "check":
+            live = self._legacy_sample(driver, partial=True)
+            self._info(gcmd, "113 inlet=0x%02x hub=0x%02x printhead=%s "
+                       "buffer=%s temp=%s humidity=%s" % (
+                           live.slot_mask, live.loaded_mask,
+                           live.filament_detected, live.buffer_state,
+                           live.temp_c, live.humidity_pct))
+            return
+        if action == "load":
+            if (self.legacy_attempted or self.legacy_loaded is not None
+                    or self.path_owner is not None or self.tail_slot is not None
+                    or self.store.setting("hotend_feed_pending") is not None):
+                raise BoxError("Previous feed unresolved")
+            fresh = self._legacy_path(slot, False)
+            if fresh.buffer_state == 1:
+                raise BoxError("Buffer is full before loading")
+            self.legacy_attempted = True
+            self.physical_load(slot, legacy=True)
+            if key != (self._legacy_identity(driver), slot):
+                raise BoxError("CFS session changed during load")
+            self.legacy_loaded = key
+        else:
+            if self.legacy_loaded != key or not self.hotend_feed_pending(slot):
+                raise BoxError("No matching verified test load")
+            if not self._extruder_can_move():
+                raise BoxError("Heat the nozzle for the loaded material")
+            self._legacy_path(slot, True)
+            self.legacy_loaded = None
+            self.physical_unload(legacy_slot=slot)
+            self.legacy_attempted = False
+        self._info(gcmd, "Verified 113 %s of slot %s" % (action, "ABCD"[slot]))
+
     def cmd_debug(self, gcmd):
         raw = bool(gcmd.get_int("RAW", 0, minval=0, maxval=1))
         self._info(gcmd, "=== BOX DEBUG DUMP ===")
@@ -3876,6 +4496,8 @@ class Box:
     # ------------------------------------------------------------------
 
     def _cut_sensor_callback(self, eventtime, state):
+        if self.cut_sensor_state != bool(state):
+            self.cut_edges += 1
         self.cut_sensor_state = bool(state)
 
     @contextmanager
@@ -4131,6 +4753,35 @@ class Box:
             toolhead.wait_moves()
         return True
 
+    @property
+    def cut_unfinished(self):
+        """The last cut stopped partway, and that filament is still there."""
+        return bool(self.store.setting(CUT_SETTING, False))
+
+    @cut_unfinished.setter
+    def cut_unfinished(self, value):
+        if value == self.cut_unfinished:
+            return
+        try:
+            if value:
+                self.store.set_setting(CUT_SETTING, True)
+            else:
+                self.store.clear_settings(CUT_SETTING)
+        except OSError:
+            # Known until the next restart; no reason to stop a print.
+            _klog("saving the cut state failed", level=logging.exception)
+
+    def require_finished_cut(self):
+        """Refuse to move and cut filament that may be cut halfway already.
+
+        The second cut would land on another spot, and the piece between the
+        two could come loose where neither the extruder nor the CFS holds it.
+        """
+        if self.cut_unfinished:
+            raise BoxError(
+                "The last cut didn't finish. Use Release filament "
+                "(BOX_RELEASE) instead; it does not cut")
+
     def cut_filament(self, force=False):
         detected, sensor_error = self.get_filament_sensor_state()
         if not force and sensor_error is None and not detected:
@@ -4182,31 +4833,96 @@ class Box:
         toolhead.wait_moves()
         if not self.get_cut_sensor_state():
             raise BoxError("Cut sensor is not in standby")
+        self.cut_unfinished = True
 
         self._info(self.gcode, "Cutting filament")
+        self.cut_strikes_made = self.cut_strokes_made = 0
+        edges = self.cut_edges
         returned = False
-        for attempt in range(3):
-            if attempt:
-                self._info(self.gcode, "Cut retry %d/3" % (attempt + 1))
-            zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
-            toolhead.wait_moves()
-            zone.service_move(x=self.pre_cut_x, velocity=self.travel_velocity)
-            toolhead.wait_moves()
-            self._wait_cut_return(1.0)
+        # A motor fault from here on happened at the cutter.
+        self.cutting = True
+        try:
+            returned = self._strike_cutter(toolhead, zone)
+        finally:
+            self.cutting = False
+            self._log_cut(self.cut_edges - edges, returned)
+        if not returned:
+            raise BoxError("Cutter did not return to standby after 3 attempts")
+        self.cut_unfinished = False
+
+    @contextmanager
+    def _strikes_override(self, gcmd):
+        """Use the command's STRIKES for its own cut only.
+
+        BOX_CUT does not take it: every BOX_CUT retracts the filament
+        afterwards, so repeating one strikes another spot.
+        """
+        configured = self.cut_strikes
+        self.cut_strikes = gcmd.get_int(
+            "STRIKES", None, minval=1, maxval=CUT_MAX_STROKES) or configured
+        try:
+            yield
+        finally:
+            self.cut_strikes = configured
+
+    def _log_cut(self, edges, returned):
+        """Log what the lever sensor saw. Nothing depends on it here."""
+        count = self.store.setting(CUT_COUNT_SETTING, 0)
+        count = count + 1 if type(count) is int else 1
+        _klog(
+            "cut %d: %s, strikes=%d of %d, strokes=%d, lever edges=%d "
+            "(%d expected)", count, "returned" if returned else "not finished",
+            self.cut_strikes_made, self.cut_strikes, self.cut_strokes_made,
+            edges, 2 * self.cut_strokes_made)
+        try:
+            self.store.set_setting(CUT_COUNT_SETTING, count)
+        except OSError:
+            _klog("saving the cut counter failed", level=logging.exception)
+
+    def _cutter_stroke(self, toolhead, zone):
+        self.cut_strokes_made += 1
+        zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
+        toolhead.wait_moves()
+        zone.service_move(x=self.pre_cut_x, velocity=self.travel_velocity)
+        toolhead.wait_moves()
+        return self._wait_cut_return(1.0)
+
+    def _strike_spot(self, toolhead, zone):
+        """Strike cut_strikes times before the filament moves again."""
+        motors = self.printer.lookup_object("motor_control", None)
+        while True:
+            started = self.reactor.monotonic()
+            self.cut_strikes_made += 1
+            standby = self._cutter_stroke(toolhead, zone)
+            if not standby or self.cut_strikes_made >= self.cut_strikes:
+                return
+            # The motor's answer can arrive after the stroke has ended.
+            signalled = (motors is not None
+                         and motors.wait_stall_queries(("x", "y"), started))
+            if self.printer.is_shutdown():
+                raise BoxError(self.printer.get_state_message()[0])
+            if signalled:
+                _klog("no further strikes: a motor signalled a stall",
+                      level=logging.warning)
+                return
+
+    def _strike_cutter(self, toolhead, zone):
+        self._strike_spot(toolhead, zone)
+        while True:
             self._cut_extruder_jog(
                 toolhead, -CUT_POST_RETRACT_MM, self.retract_velocity
             )
             if self._wait_cut_return(CUT_RETURN_WAIT):
-                returned = True
-                break
-            if attempt < 2:
-                self._cut_extruder_jog(
-                    toolhead, CUT_POST_RETRACT_MM, self.retract_velocity
-                )
-                self.reactor.pause(self.reactor.monotonic() + CUT_RETRY_SETTLE)
-
-        if not returned:
-            raise BoxError("Cutter did not return to standby after 3 attempts")
+                return True
+            if self.cut_strokes_made >= CUT_MAX_STROKES:
+                return False
+            self._cut_extruder_jog(
+                toolhead, CUT_POST_RETRACT_MM, self.retract_velocity
+            )
+            self.reactor.pause(self.reactor.monotonic() + CUT_RETRY_SETTLE)
+            self._info(self.gcode, "Cut retry %d/%d" % (
+                self.cut_strokes_made + 1, CUT_MAX_STROKES))
+            self._cutter_stroke(toolhead, zone)
 
     def _lift_for_cut(self, toolhead):
         status = toolhead.get_status(self.reactor.monotonic())
@@ -4310,6 +5026,7 @@ class Box:
 
     def _printhead_cleared(self):
         """The printhead sensor's own edge, so no poll can miss it."""
+        self.cut_unfinished = False
         tail = self.tail_slot
         self._forget_tail()
         if tail is not None and self.path_owner == tail:
@@ -4731,9 +5448,15 @@ class Box:
         return latched
 
     def check_operation_abort(self, generation):
-        if self.printer.is_shutdown() or not self.drivers_ready:
+        """Raise if the operation must stop.
+
+        A generation of None is for work that continues without the CFS.
+        """
+        if self.printer.is_shutdown() or (
+            generation is not None and not self.drivers_ready
+        ):
             raise BoxError("CFS is not ready")
-        if generation != self.fault_generation:
+        if generation is not None and generation != self.fault_generation:
             raise BoxError(
                 self.last_fatal_reason or "CFS fault detected during operation"
             )
@@ -4789,12 +5512,40 @@ class Box:
     def _address_slot(global_slot):
         return global_slot // SLOTS_PER_BOX + 1, global_slot % SLOTS_PER_BOX
 
-    def read_live_state(self, include_topology=True, strict=True, retry=True):
+    def _record_status_poll(self, replies, responded, unsupported, unverified):
+        """Reachability and evidence of a loaded path are independent."""
+        self.box_replies = replies
+        for address in self.drivers:
+            if address not in responded:
+                self.box_misses[address] = self.box_misses.get(address, 0) + 1
+                if self.box_misses[address] == OFFLINE_POLLS:
+                    self.unsupported_status.discard(address)
+                    self._warn("CFS unit %d disconnected." % address)
+                continue
+            self.box_misses[address] = 0
+            if address in unsupported:
+                if address not in self.unsupported_status:
+                    self._warn(UNSUPPORTED_MESSAGE % address)
+                self.unsupported_status.add(address)
+                self.box_last.pop(address, None)
+            # Neither an event-only poll nor a wire error proves recovery.
+            if address not in unverified:
+                self.unsupported_status.discard(address)
+            if (address in self.unsupported_status
+                    or self.drivers[address].mask_blocked is True):
+                continue
+            self.offline_handled.discard(address)
+            if address in replies:
+                self.box_last[address] = replies[address]
+
+    def read_live_state(self, include_topology=True, strict=True,
+                        startup=False, retry=True):
         """Read one coherent safety snapshot; callers never mix cache epochs.
 
         The snapshot is always published. With filament at more than one hub
         lane the loaded slot is unknown: strict callers, the operations, then
-        get a BoxError; the poll passes strict=False and carries on.
+        get a BoxError; the poll passes strict=False and carries on. Only
+        discovery passes startup, to read before the drivers are ready.
 
         A superseded snapshot can be sampled again from the beginning,
         but only while the original connection, fault and operation context
@@ -4806,7 +5557,7 @@ class Box:
         depth = self.operation_depth
 
         def current():
-            return (self.drivers_ready
+            return ((self.drivers_ready or startup)
                     and self._connection_generation == connection
                     and self.fault_generation == fault
                     and self.operation_depth == depth)
@@ -4815,7 +5566,8 @@ class Box:
             if attempt > 1 and not current():
                 raise StaleBoxRead("CFS state changed during read; try again")
             try:
-                snap = self._read_live_state(include_topology, strict)
+                snap = self._read_live_state(
+                    include_topology, strict, startup)
             except NewerBoxState as exc:
                 if not current():
                     # A newer snapshot alone is retryable; a real change
@@ -4832,7 +5584,7 @@ class Box:
                         "CFS state changed during read; try again")
                 return snap
 
-    def _read_live_state(self, include_topology, strict):
+    def _read_live_state(self, include_topology, strict, startup):
         generation = self._connection_generation
         fault_generation = self.fault_generation
         previous_snapshot = self.snapshot
@@ -4843,7 +5595,7 @@ class Box:
             # operation, or a disconnect can invalidate the sampled path.
             message = "CFS state changed during read; try again"
             if (generation != self._connection_generation
-                    or not self.drivers_ready
+                    or not (self.drivers_ready or startup)
                     or self.operation_depth != depth
                     or (check_fault and self.fault_generation
                         != fault_generation)):
@@ -4856,16 +5608,23 @@ class Box:
         if detected is False:
             # The external spool can be pulled and replaced while idle.
             self.change_engine.external_confirmed = False
+            self.cut_unfinished = False
         loaded = -1
         loaded_mask = 0
         replies = {}
         responded = set()
+        unsupported = set()
         lanes = {}
         for address, driver in sorted(self.drivers.items()):
             try:
                 reply = self._query_box_snapshot(
                     address, driver, include_topology
                 )
+            except box_protocol.UnsupportedBoxStatus:
+                responded.add(address)
+                unsupported.add(address)
+                validate()
+                continue
             except Exception as exc:
                 _klog(
                     "box %d status query failed: %s",
@@ -4889,19 +5648,11 @@ class Box:
             address for address, reply in replies.items()
             if (reply.box_state is not None
                 and reply.downstream_mask is not None))
-        self.box_replies = replies
-        for address in self.drivers:
-            if address in responded:
-                self.box_misses[address] = 0
-                self.offline_handled.discard(address)
-                if address in replies:
-                    self.box_last[address] = replies[address]
-            else:
-                self.box_misses[address] = self.box_misses.get(address, 0) + 1
-                if self.box_misses[address] == OFFLINE_POLLS:
-                    self._warn("CFS unit %d disconnected." % address)
+        self._record_status_poll(replies, responded, unsupported, unverified)
+        blocked = {a for a, d in self.drivers.items() if d.mask_blocked is True}
+        unverified.update(blocked)
         conflict = self._update_path_conflict(lanes, replies)
-        if conflict is not None:
+        if conflict is not None or self.unsupported_status or blocked:
             # Nothing is inferred from an ambiguous path: ownership, tail
             # and tracking keep what they had until it clears.
             for address, mask in lanes.items():
@@ -5029,6 +5780,11 @@ class Box:
         if strict and sensor_error:
             raise BoxError(
                 "Unable to verify printhead sensor: %s" % sensor_error)
+        if strict and blocked:
+            raise BoxError("CFS sensor reply uncertain for box %d. Restart "
+                           "the printer and CFS together." % min(blocked))
+        if strict and self.unsupported_status:
+            raise BoxError(UNSUPPORTED_MESSAGE % min(self.unsupported_status))
         if strict and unverified:
             raise BoxError("Unable to verify fresh CFS state for box %s" %
                            ", ".join(map(str, sorted(unverified))))
@@ -5127,7 +5883,8 @@ class Box:
                 if self.operation_depth or not self.drivers_ready:
                     self.next_idle_snapshot = 0.0
                     return eventtime + 0.25
-            if self._presence_mask() == self.snapshot.slot_mask:
+            if (not any(d.mask_blocked is True for d in self.drivers.values())
+                    and self._presence_mask() == self.snapshot.slot_mask):
                 return min(self.next_idle_snapshot, eventtime + PRESENCE_POLL)
         include_topology = (
             not self.snapshot.tracking
@@ -5144,6 +5901,8 @@ class Box:
             self._log_contained("status poll", exc)
             return eventtime + ERROR_BACKOFF
         self._clear_contained("status poll")
+        if snap.data_ready and snap.conflict is None:
+            self._apply_pending_reader_policy()
         if self.operation_depth or self.snapshot is not snap:
             self.next_idle_snapshot = 0.0
             return eventtime + 0.25
@@ -5160,7 +5919,8 @@ class Box:
             self._contained("conflict watch", self.pause_for_path_conflict)
         else:
             # These infer from the loaded slot, unknown during a conflict.
-            self._contained("release", self._release_unused_boxes)
+            if snap.data_ready:
+                self._contained("release", self._release_unused_boxes)
             if current():
                 self._contained(
                     "offline watch", self._watch_loaded_box_offline, snap
@@ -5249,10 +6009,9 @@ class Box:
         return True
 
     def _watch_loaded_box_offline(self, snap):
-        """Pause when the box feeding a print goes offline.
+        """Pause if the feeding box goes offline or loses usable status.
 
-        Nothing feeds the filament or watches for clogs while it is gone.
-        Resume retries the slot, which needs the box back online.
+        A short status cannot verify the path for an automatic retry.
         """
         slot = snap.loaded_slot
         if not self.is_physical_slot(slot):
@@ -5264,7 +6023,12 @@ class Box:
         address, _local = self._address_slot(slot)
         # Once an outage: other reads can count the miss that takes the box
         # offline, so this poll may not be the one that did.
-        if self._box_online(address) or address in self.offline_handled:
+        unsupported = address in self.unsupported_status
+        blocked = (address in self.drivers
+                   and self.drivers[address].mask_blocked is True)
+        if address in self.offline_handled:
+            return
+        if self._box_online(address) and not (unsupported or blocked):
             return
         stats = self.printer.lookup_object("print_stats")
         if stats.state not in ("printing", "paused"):
@@ -5272,13 +6036,20 @@ class Box:
         self.offline_handled.add(address)
         # A recovery already waiting keeps its own instructions.
         if self.change_engine.resume_recovery is None:
+            if blocked:
+                reason = "CFS unit %d sensor reply uncertain." % address
+                action = "Restart the printer and CFS together before use."
+            elif unsupported:
+                reason = UNSUPPORTED_MESSAGE % address
+                action = "Verify the filament path before resuming."
+            else:
+                reason = "CFS unit %d went offline with %s loaded." % (
+                    address, self.slot_label(slot))
+                action = ("Wait for CFS unit %d to reconnect, then resume."
+                          % address)
             self.change_engine.block_resume(
-                "CFS unit %d went offline with %s loaded."
-                % (address, self.slot_label(slot)),
-                target=slot,
-                automatic=True,
-                action=("Wait for CFS unit %d to reconnect, then resume."
-                        % address),
+                reason, target=slot, automatic=not (unsupported or blocked),
+                action=action
             )
             self._warn(self.change_engine.recovery_notice())
         if stats.state == "printing":
@@ -5339,8 +6110,6 @@ class Box:
         self._connection_generation += 1
         self.fault_generation += 1
         self.last_fatal_reason = "CFS unit %d reconnected" % address
-        generation = self._connection_generation
-        self.snapshot = replace(self.snapshot, data_ready=False)
         self.box_misses[address] = 0
         self.offline_handled.discard(address)
         self.fault_episodes.pop(address, None)
@@ -5359,28 +6128,14 @@ class Box:
             self._forget_rfid_identity(slot)
             self._invalidate_spoolman(slot)
         self.rfid_presence.pop(address, None)
-        # Reuse the actual initialization readiness gate. A newly started
-        # read cannot report a verified path until the reset unit is ready.
-        self.drivers_ready = False
-        try:
-            self._initialize_box_rfid(address, self.drivers[address])
-        except Exception as exc:
-            self._warn(
-                "RFID initialization failed on box %d: %s" % (address, exc)
-            )
-        finally:
-            if (generation == self._connection_generation
-                    and not self.printer.is_shutdown()):
-                # A contained RFID error still permits later status reads,
-                # as before; the snapshot itself remains unverified.
-                self.drivers_ready = True
-        if (generation != self._connection_generation
-                or self.printer.is_shutdown()):
-            return
-        self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
-        self._refresh_rfid_remaining((address,))
-        if generation == self._connection_generation:
-            self._info(self.gcode, "CFS unit %d reconnected." % address)
+        self.drivers[address].invalidate_status()
+        self._pending_reader_policy.add(address)
+        self.next_idle_snapshot = 0.
+        self.snapshot = replace(
+            self.snapshot, data_ready=False, loaded_slot=None,
+            loaded_mask=0, tracking=False, slot_mask=self._presence_mask()
+        )
+        self._info(self.gcode, "CFS unit %d reconnected." % address)
 
     def _observe_fault(self, address, reply):
         status = reply.status
@@ -5614,14 +6369,20 @@ class Box:
         return driver, address, local
 
     @contextmanager
-    def _cleanup_failed_load(self, driver, local):
+    def _cleanup_failed_load(self, driver, local, legacy=False):
+        pending = [True]
         try:
-            yield
+            yield pending
         except Exception:
+            # 113 stage 6 outside the active feed worker may start a new
+            # buffer fill. Never replay it after a terminal response.
+            if legacy and not pending[0]:
+                raise
             # Stage 4 may already be feeding even when its ACK was lost.
             # Stop inside the caller's transport session before releasing it.
             try:
-                reply = driver.load_stage(local, 6, timeout=1.0)
+                reply = driver.load_stage(
+                    local, 6, timeout=5. if legacy else 1.)
                 if reply is None or reply.status != 0:
                     self._warn("Unable to verify CFS feed stop after failure")
             except Exception:
@@ -5629,20 +6390,23 @@ class Box:
                 self._warn("Unable to deliver CFS feed stop after failure")
             raise
 
-    def physical_load(self, slot, fault_generation=None):
+    def physical_load(self, slot, fault_generation=None, legacy=False):
         if not self.is_physical_slot(slot):
             raise BoxError("Physical load requires an online CFS slot")
         if fault_generation is None:
             fault_generation = self.fault_generation
         self.check_operation_abort(fault_generation)
         driver, address, local = self._driver_for_slot(slot)
+        # 113 may start another fill on a stage 6 sent after a feed ended.
+        quiet = legacy or driver.legacy is True
         if not self._box_online(address):
             raise BoxError(
                 "CFS unit %d is not responding (%s)"
                 % (address, self.slot_label(slot))
             )
         with self._operation():
-            live = self.read_live_state(include_topology=False)
+            live = (self._legacy_path(slot, False) if legacy else
+                    self.read_live_state(include_topology=False))
             self.check_operation_abort(fault_generation)
             if live.loaded_slot == self.external_slot:
                 raise BoxError(
@@ -5684,7 +6448,9 @@ class Box:
             )
             self.check_operation_abort(fault_generation)
             self._info(self.gcode, "Loading %s" % self.slot_label(slot))
-            if slot in self.rfid_pending:
+            if legacy and not slots.value & (1 << local):
+                raise BoxError("Inlet changed before feeding")
+            if not legacy and slot in self.rfid_pending:
                 try:
                     # Read the state again: the clear above ends the error
                     # or print state that kept the CFS from reading the tag.
@@ -5721,10 +6487,14 @@ class Box:
 
             with (
                 driver.load_session() as load_driver,
-                self._cleanup_failed_load(load_driver, local),
+                self._cleanup_failed_load(
+                    load_driver, local, quiet) as pending,
             ):
                 stage4 = load_driver.load_stage(local, 4, timeout=1.0)
+                if legacy and stage4 is None:
+                    raise BoxError("Missing feed acknowledgement")
                 if stage4 is not None and stage4.status != 0x00:
+                    pending[0] = False
                     raise BoxError(box_protocol.status_detail(stage4.status))
                 self.check_operation_abort(fault_generation)
 
@@ -5744,11 +6514,20 @@ class Box:
                         break
 
                     stage5 = load_driver.load_stage(local, 5, timeout=1.0)
+                    if legacy and stage5 is None:
+                        raise BoxError("Lost feed progress response")
                     if stage5 is None:
                         self.reactor.pause(
                             self.reactor.monotonic() + STAGE5_POLL
                         )
                         continue
+                    if legacy and stage5.status in (0x0A, 0x0B, 0x0C):
+                        pending[0] = False
+                        self._record_command_fault(stage5, "load stage 5")
+                        raise BoxError(
+                            box_protocol.status_detail(stage5.status))
+                    if stage5.status != 0x00:
+                        pending[0] = False
                     if stage5.status in (0x0A, 0x0B):
                         self._record_command_fault(stage5, "load stage 5")
                         raise BoxError(
@@ -5766,10 +6545,12 @@ class Box:
                             stall_retried = True
                             clean_load = False
                             self.check_operation_abort(fault_generation)
+                            pending[0] = True
                             stage4 = load_driver.load_stage(
                                 local, 4, timeout=1.0
                             )
                             if stage4 is not None and stage4.status != 0x00:
+                                pending[0] = False
                                 raise BoxError(
                                     box_protocol.status_detail(stage4.status)
                                 )
@@ -5786,6 +6567,8 @@ class Box:
                     # The feed reply carries the odometer: live progress
                     # without another request on the bus.
                     odometer = box_protocol.stage_odometer(stage5)
+                    if legacy and odometer is None:
+                        raise BoxError("Invalid feed progress")
                     if odometer is not None:
                         self.snapshot = replace(
                             self.snapshot, encoder_mm=odometer
@@ -5802,11 +6585,17 @@ class Box:
                     )
 
                 self.check_operation_abort(fault_generation)
+                pending[0] = False
                 self._require_reply(
                     load_driver.load_stage(local, 6, timeout=5.0),
                     "load stage 6",
                 )
                 self.check_operation_abort(fault_generation)
+            if legacy:
+                # Stop at confirmed sensor arrival. No extra nudge,
+                # extrusion, XY retry or automatic tracking in this trial.
+                self._legacy_path(slot, True)
+                return False
             stage7 = driver.load_stage(local, 7, timeout=2.0)
             if stage7 is None:
                 _klog(
@@ -5877,7 +6666,7 @@ class Box:
 
     def physical_unload(
         self, allow_extruder_retract=True, fault_generation=None,
-        extruder_released=None,
+        extruder_released=None, legacy_slot=None, move_on_stall=True,
     ):
         if fault_generation is None:
             fault_generation = self.fault_generation
@@ -5886,7 +6675,9 @@ class Box:
         retract_toolhead = None
         with self._operation(), self.printhead_sensor_off():
             try:
-                live = self.read_live_state(include_topology=False)
+                live = (self._legacy_path(legacy_slot, True)
+                        if legacy_slot is not None else
+                        self.read_live_state(include_topology=False))
                 self.check_operation_abort(fault_generation)
                 if live.loaded_slot in (-1, self.external_slot):
                     return
@@ -5925,7 +6716,8 @@ class Box:
                     self.gcode.run_script_from_command(
                         "M83\nM220 S100\nM221 S100")
                     retract_toolhead = self.printer.lookup_object("toolhead")
-                    self._buffer_retract(driver, "before extruder retract")
+                    self._buffer_retract(
+                        driver, "before extruder retract", legacy_slot)
                     total = 0.0
                     previous_encoder = self._encoder(driver)
                     for attempt in range(UNLOAD_RETRIES + 1):
@@ -5941,11 +6733,14 @@ class Box:
                         retract_toolhead.wait_moves()
                         self.check_operation_abort(fault_generation)
                         total += amount
-                        self._buffer_retract(driver, "after extruder retract")
+                        self._buffer_retract(
+                            driver, "after extruder retract", legacy_slot)
                         current = self._encoder(driver)
                         detected, error = self.get_filament_sensor_state()
                         if error is None and detected is False:
                             break
+                        if legacy_slot is not None and error is not None:
+                            raise BoxError("Lost printhead sensor on release")
                         if (
                             previous_encoder is not None
                             and current is not None
@@ -5972,6 +6767,10 @@ class Box:
                     self.check_operation_abort(fault_generation)
                     if extruder_released is not None:
                         extruder_released()
+                if legacy_slot is not None:
+                    if self._legacy_nozzle():
+                        raise BoxError("Printhead still occupied after release")
+                    self._legacy_pull_check(driver, legacy_slot)
                 path_total = self.path_length(address)
                 for attempt in range(2):
                     operation = self.change_engine.running_operation()
@@ -6001,7 +6800,8 @@ class Box:
                         stall_detail = box_protocol.motor_stall_detail(
                             address, motors
                         )
-                    if not stalled or attempt:
+                    if (not stalled or attempt or legacy_slot is not None
+                            or not move_on_stall):
                         break
                     if not self.filament_retry_motion(
                         "%s stalled; moving the toolhead and trying again"
@@ -6043,6 +6843,10 @@ class Box:
                     raise BoxError(stall_detail)
                 self._require_reply(path_reply, "loaded-path retract")
                 self.check_operation_abort(fault_generation)
+                if legacy_slot is not None:
+                    self._legacy_path(legacy_slot, False)
+                    self.clear_hotend_feed_pending(legacy_slot)
+                    return
                 final = self._wait_for_state(
                     -1, False, False, fault_generation=fault_generation
                 )
@@ -6118,11 +6922,140 @@ class Box:
                     "RESTORE_GCODE_STATE NAME=_box_retract_cut MOVE=0"
                 )
 
-    def _buffer_retract(self, driver, context):
+    def _buffer_retract(self, driver, context, legacy_slot=None):
+        if legacy_slot is not None:
+            self._require_reply(
+                driver.unload_legacy_buffer(
+                    legacy_slot, BUFFER_RETRACT_TIMEOUT),
+                "legacy buffer retract")
+            return
         self._require_reply(
             driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
             "buffer retract (%s)" % context,
         )
+
+    def release_slack(self, slot):
+        """Let the CFS take up the slack that the extruder just made.
+
+        Returns the mm pulled, and whether the buffer emptied. If it did not,
+        the CFS cannot take up any more.
+        """
+        address, _local = self._address_slot(slot)
+        if (self.path_conflict is not None or not self.drivers_ready
+                or not self._box_online(address)):
+            return 0.0, False
+        try:
+            moved, status = self._release_buffer(address)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.check_operation_abort(None)  # Still raises if it was this.
+            _klog("release slack: %s", exc, level=logging.warning)
+            return 0.0, False
+        return moved, status == box_protocol.STATUS_OK
+
+    def _release_buffer(self, address):
+        """One buffer pull: the mm moved, and its status (None if lost)."""
+        # Idling the CFS also clears the last pull's timeout.
+        if not self._release_box(address):
+            return 0.0, None
+        driver = self.drivers[address]
+        before = self._optional_encoder(driver)
+        reply = driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT)
+        after = self._optional_encoder(driver)
+        moved = (
+            0.0 if before is None or after is None else abs(after - before)
+        )
+        status = None if reply is None else reply.status
+        _klog(
+            "release pull: %s, %.1f mm",
+            "no reply" if reply is None else box_protocol.status_name(status),
+            moved,
+        )
+        return moved, status
+
+    def release_pull(self, slot, full=True):
+        """Pull filament the extruder let go of until its hub lane clears.
+
+        Returns whether the lane is clear (None when unknown), the mm pulled,
+        and why the CFS stopped early, if it did. A buffer that never empties
+        fails a normal unload but is expected of broken filament, so it is
+        not a fault.
+
+        An emptied buffer means the filament is taut, not that it is free.
+        With full, or a clear printhead, the path retract that ends a normal
+        unload follows.
+        """
+        address, local = self._address_slot(slot)
+        clear, pulled, still = None, 0.0, 0
+        if self.path_conflict is not None:
+            return clear, pulled, self.path_conflict[1]
+        driver = self.drivers[address]
+        try:
+            for pulls in range(RELEASE_PULLS + 1):
+                self.check_operation_abort(None)
+                if not self.drivers_ready or not self._box_online(address):
+                    return None, pulled, "The CFS isn't responding."
+                state = self._query_box_snapshot(address, driver, False)
+                lanes = getattr(state, "downstream_mask", None)
+                clear = None if lanes is None else not lanes & (1 << local)
+                if clear is None:
+                    return clear, pulled, "The CFS isn't responding."
+                motors = box_protocol.stalled_motors(state)
+                if pulls and motors:
+                    return clear, pulled, box_protocol.motor_stall_detail(
+                        address, motors
+                    )
+                if clear:
+                    break
+                if self.get_filament_sensor_state()[0] is False:
+                    return self._release_path(address, local, driver, pulled)
+                if still == 2 or pulls == RELEASE_PULLS:
+                    break
+                moved, status = self._release_buffer(address)
+                pulled += moved
+                still = still + 1 if moved < RELEASE_STILL_MM else 0
+                if status is None:
+                    return None, pulled, "The CFS stopped responding."
+                if status == box_protocol.STATUS_OK:
+                    if full:
+                        return self._release_path(
+                            address, local, driver, pulled)
+                    break
+                if status != box_protocol.STATUS_UNLOAD_BUFFER_TIMEOUT:
+                    return clear, pulled, box_protocol.status_detail(status)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.check_operation_abort(None)
+            _klog("release pull failed: %s", exc, level=logging.warning)
+            return None, pulled, "The CFS stopped responding."
+        return clear, pulled, None
+
+    def _release_path(self, address, local, driver, pulled):
+        """Finish a release like a normal unload, without the extruder."""
+        problem = None
+        before = self._optional_encoder(driver)
+        self._release_box(address)  # Clears a timeout from an earlier pull.
+        try:
+            # The user's hands may be at the printhead: do not move it.
+            self.physical_unload(
+                allow_extruder_retract=False, move_on_stall=False)
+        except Exception as exc:
+            self.check_operation_abort(None)
+            _klog("release path retract: %s", exc, level=logging.warning)
+            problem = str(exc)
+        after = self._optional_encoder(driver)
+        if before is not None and after is not None:
+            pulled += abs(after - before)
+        state = self._query_box_snapshot(address, driver, False)
+        lanes = getattr(state, "downstream_mask", None)
+        clear = None if lanes is None else not lanes & (1 << local)
+        # With the lane clear, only the printhead sensor is left to explain.
+        return clear, pulled, None if clear else problem
+
+    def forget_released_path(self):
+        """Every sensor reads clear: drop what was kept to recover it."""
+        self._clear_runout_state()
+        self.clear_hotend_feed_pending()
+        self.legacy_attempted = self.legacy_prime_started = False
+        self.legacy_loaded = self.legacy_primed = None
 
     def activate_tracking(self, slot):
         driver, address, local = self._driver_for_slot(slot)

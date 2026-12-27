@@ -2,6 +2,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
+import json
 from pathlib import Path
 import struct
 import sys
@@ -33,6 +34,9 @@ class LoadController:
         self.state_status = 0
         self.drop_after_unload = False
         self.bad_after_unload = False
+        self.short_status = set()
+        self.version = b"122"
+        self.buffer_lanes = []
         self.drop_state = False
         self.bad_state = False
         self.on_feed = lambda: None
@@ -49,7 +53,10 @@ class LoadController:
         elif command == protocol.CMD_ENCODER:
             response = struct.pack('>f', self.encoder)
         elif command == protocol.CMD_SLOT_MASK:
-            response = b'\x01'
+            response = bytes((1 if not payload[0] else
+                              int(self.path_present),))
+        elif command == protocol.CMD_VERSION_SN:
+            response = self.version + b"0" * 19
         elif command == protocol.CMD_BUFFER:
             response = b'\x01'
         elif command == protocol.CMD_BOX_STATE:
@@ -61,6 +68,8 @@ class LoadController:
             state = protocol.BOX_STATE_PRINT if self.tracking else 0
             response = bytes((32, 55, 0, state,
                               int(self.path_present), 1))
+            if address in self.short_status:
+                response = response[:4]
             status = self.state_status
         elif command == protocol.CMD_LOAD:
             stage = payload[1]
@@ -78,6 +87,8 @@ class LoadController:
                 self.state_status = status
         elif command == protocol.CMD_UNLOAD:
             self.unload_requests.append(payload[1])
+            if payload[1] == 0:
+                self.buffer_lanes.append(payload[0])
             status = self.unload_status
             if status == 0 and payload[1] == 1:
                 self.path_present = False
@@ -458,6 +469,143 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertTrue(self.controller.path_present)
         self.assertEqual(self.controller.unload_requests, [1])
 
+    def test_short_status_is_online_but_cannot_authorize_motion(self):
+        del self.box.read_live_state
+        self.box.read_live_state()
+        self.controller.short_status.add(1)
+        for _ in range(box.OFFLINE_POLLS + 1):
+            live = self.box.read_live_state(strict=False)
+            self.assertFalse(live.data_ready)
+            self.assertIsNone(live.loaded_slot)
+        status = self.box.get_status(0.)
+        unit, = status['boxes']
+        self.assertTrue(unit['online'])
+        self.assertEqual(unit['status'], 'UNSUPPORTED_STATUS')
+        self.assertEqual(status['status'], 'UNSUPPORTED_STATUS')
+        self.assertEqual(unit['state'], 'UNKNOWN')
+        self.assertIsNone(unit['temp_c'])
+        self.assertIn('firmware', unit['fault']['message'])
+        self.assertEqual(self.box.box_replies, {})
+        with self.assertRaisesRegex(box.BoxError, 'four-byte'):
+            self.box.physical_load(0)
+        with self.assertRaisesRegex(box.BoxError, 'four-byte'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.controller.unload_requests, [])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.controller.short_status.clear()
+        self.controller.bad_state = True
+        self.assertFalse(self.box.read_live_state(strict=False).data_ready)
+        self.assertEqual(self.box.get_status(0.)['boxes'][0]['status'],
+                         'UNSUPPORTED_STATUS')
+        self.controller.bad_state = False
+        self.assertTrue(self.box.read_live_state().data_ready)
+        unit, = self.box.get_status(0.)['boxes']
+        self.assertIsNone(unit['fault'])
+        self.assertEqual(unit['temp_c'], 32)
+
+    def _use_113(self):
+        del self.box.read_live_state
+        self.controller.short_status.add(1)
+        self.controller.version = b"113"
+
+    def test_113_loads_tracks_and_unloads_like_newer_firmware(self):
+        self._use_113()
+        live = self.box.read_live_state()
+        self.assertTrue(live.data_ready)
+        self.assertEqual(live.loaded_slot, -1)
+        self.box.physical_load(0)
+        live = self.box.read_live_state()
+        self.assertEqual(live.loaded_slot, 0)
+        self.assertTrue(live.tracking)
+        unit, = self.box.get_status(0.)['boxes']
+        self.assertEqual((unit['state'], unit['temp_c'], unit['fault']),
+                         ('PRINT', 32, None))
+        self.box._buffer_retract(self.box.drivers[1], 'test')
+        self.assertEqual(self.controller.buffer_lanes, [1])
+        self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.box.read_live_state().loaded_slot, -1)
+        self.assertFalse(self.box.drivers[1].reader_ready)
+
+    def test_113_runout_and_refill_faults_keep_their_meaning(self):
+        self._use_113()
+        self.box.physical_load(0)
+        self.controller.state_status = protocol.STATUS_RUNOUT
+        reply = self.box.drivers[1].query_box_state()
+        self.assertEqual(reply.status, protocol.STATUS_RUNOUT)
+        self.assertEqual(reply.downstream_mask, 1)
+
+    def test_113_feed_fault_never_restarts_the_hub(self):
+        self._use_113()
+        self.box.read_live_state()
+        send = self.controller.cmd_send_data_with_response
+
+        def fault(request, timeout):
+            if request[3] == protocol.CMD_LOAD and request[5] == 5:
+                self.controller.stages.append(5)
+                return build_485_frame(1, request[3], bytes(4),
+                                       header_byte=protocol.STATUS_OVERTRAVEL)
+            return send(request, timeout)
+
+        self.controller.cmd_send_data_with_response = fault
+        with self.assertRaises(box.BoxError):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 5])
+
+    def test_113_lost_lane_reply_recovers_in_the_same_poll(self):
+        self._use_113()
+        self.box.read_live_state()
+        send, lost = self.controller.cmd_send_data_with_response, [1]
+        blocked = [0]
+        self.controller.cfs_mask_blocked = lambda address: blocked[0] > 0
+
+        def drop(request, timeout):
+            if request[3] == protocol.CMD_SLOT_MASK and request[4]:
+                if lost:
+                    lost.pop()
+                    blocked[0] = 2
+                if blocked[0]:
+                    return None
+            if request[3] == protocol.CMD_BOX_STATE and blocked[0]:
+                blocked[0] -= 1
+            return send(request, timeout)
+
+        self.controller.cmd_send_data_with_response = drop
+        self.assertTrue(self.box.read_live_state().data_ready)
+        self.assertFalse(self.box.box_misses.get(1))
+
+    def test_short_status_then_silence_is_offline(self):
+        del self.box.read_live_state
+        self.controller.short_status.add(1)
+        self.box.read_live_state(strict=False)
+        self.controller.drop_state = True
+        for _ in range(box.OFFLINE_POLLS):
+            self.box.read_live_state(strict=False)
+        unit, = self.box.get_status(0.)['boxes']
+        self.assertFalse(unit['online'])
+        self.assertEqual(unit['status'], 'NO_RESPONSE')
+        self.assertIsNone(unit['fault'])
+
+    def test_short_status_keeps_last_owner_and_pauses_once(self):
+        del self.box.read_live_state
+        self.box.drivers[2] = protocol.BoxDriver(self.controller, 2)
+        self.box.box_ids[2] = bytes(range(13, 25))
+        self.box.path_owner = 0
+        self.controller.short_status.add(1)
+        self.controller.path_present = True
+        self.printer.objects['print_stats'].state = 'printing'
+        self.box.pause_print = mock.Mock()
+        for _ in range(2):
+            live = self.box.read_live_state(strict=False)
+            self.assertIsNone(live.loaded_slot)
+            self.assertEqual(self.box.path_owner, 0)
+            self.box._watch_loaded_box_offline(live)
+        self.box.pause_print.assert_called_once()
+        self.assertFalse(self.box.change_engine.resume_recovery.automatic)
+        first, second = self.box.get_status(0.)['boxes']
+        self.assertEqual(first['status'], 'UNSUPPORTED_STATUS')
+        self.assertEqual(second['temp_c'], 32)
+
     def test_real_live_snapshot_verifies_tracking_and_sensor_together(self):
         self.box.physical_load(0)
         del self.box.read_live_state
@@ -639,6 +787,180 @@ class CFSPipelineTests(unittest.TestCase):
             mock.call(x=-7., velocity=self.box.cut_velocity),
             mock.call(x=10., velocity=self.box.travel_velocity)])
         zone.widened_x_min.assert_called_once_with(-12.)
+
+    def test_cutting_is_reported_only_during_the_strokes(self):
+        for failure in (None, RuntimeError('stroke failed')):
+            with self.subTest(failure=failure):
+                self.configure_cutter()
+                seen = []
+
+                def move(**kwargs):
+                    seen.append((kwargs['x'], self.box.cutting))
+                    if failure is not None and kwargs['x'] == self.box.cut_x:
+                        raise failure
+
+                self.box.service_zone.service_move.side_effect = move
+                if failure is None:
+                    self.box.cut_filament(force=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'stroke failed'):
+                        self.box.cut_filament(force=True)
+                self.assertEqual(seen[:2], [(10., False), (-7., True)])
+                self.assertFalse(self.box.cutting)
+
+    def strike(self, strikes, sticks=(), fault=None, returns=True):
+        """Cut, recording strokes (S) and extruder moves in order.
+
+        sticks: strokes the lever does not come back from by itself. fault:
+        called at the end of a stroke, with its number.
+        """
+        self.configure_cutter()
+        self.box.cut_strikes = strikes
+        trace, strokes = [], []
+        clock = self.box.reactor.monotonic
+
+        def move(**kwargs):
+            if kwargs['x'] == self.box.cut_x:
+                self.assertEqual(kwargs['velocity'], self.box.cut_velocity)
+                if len(strokes) not in sticks:
+                    self.assertTrue(self.box.cut_sensor_state)
+                # Set before the first strike, kept until after the last.
+                self.assertTrue(self.box.cut_unfinished)
+                trace.append('S')
+                strokes.append(clock())
+                self.box._cut_sensor_callback(clock(), False)
+            elif strokes:
+                if fault is not None:
+                    fault(len(strokes))
+                if len(strokes) not in sticks:
+                    self.box._cut_sensor_callback(clock(), True)
+
+        def jog(_toolhead, distance, _feed):
+            trace.append(distance)
+
+        self.box.service_zone.service_move.side_effect = move
+        with mock.patch.object(self.box, '_cut_extruder_jog', jog):
+            try:
+                self.box.cut_filament(force=True)
+                self.assertTrue(returns)
+                self.assertFalse(self.box.cut_unfinished)
+            except box.BoxError as error:
+                self.assertFalse(returns, error)
+                self.assertTrue(self.box.cut_unfinished)
+                trace.append(str(error))
+        return trace
+
+    def cut_log(self, *args, **kwargs):
+        with self.assertLogs(level='INFO') as logs:
+            trace = self.strike(*args, **kwargs)
+        line, = [text for text in logs.output if 'lever edges' in text]
+        return trace, line
+
+    def test_strikes_come_before_the_retract(self):
+        for strikes in (1, 2, 3):
+            with self.subTest(strikes=strikes):
+                edges = self.box.cut_edges
+                trace, line = self.cut_log(strikes)
+                self.assertEqual(trace, ['S'] * strikes + [-3.])
+                self.assertEqual(self.box.cut_edges - edges, 2 * strikes)
+                self.assertEqual(self.box.cut_strikes_made, strikes)
+                self.assertIn('lever edges=%d (%d expected)' % (
+                    2 * strikes, 2 * strikes), line)
+
+    def test_stuck_lever_never_adds_strokes_beyond_three(self):
+        stuck = 'Cutter did not return to standby after 3 attempts'
+        for strikes in (1, 2, 3):
+            for first in range(1, strikes + 1):
+                with self.subTest(strikes=strikes, first=first):
+                    trace = self.strike(
+                        strikes, sticks=range(first, 4), returns=False)
+                    self.assertEqual(
+                        trace, ['S'] * first + [-3.]
+                        + [3., 'S', -3.] * (3 - first) + [stuck])
+                    self.assertFalse(self.box.cutting)
+
+    def test_a_retry_that_frees_the_lever_finishes_the_cut(self):
+        self.assertEqual(self.strike(3, sticks=(1,)),
+                         ['S', -3., 3., 'S', -3.])
+        # The guarded unload counts the strikes, not the retry.
+        self.assertEqual(self.box.cut_strikes_made, 1)
+
+    def test_motor_fault_stops_the_strikes(self):
+        stopped = []
+        self.printer.is_shutdown = lambda: bool(stopped)
+        self.printer.get_state_message = lambda: (stopped[0], 'shutdown')
+        pending = []
+
+        def answer(axes, since):
+            self.assertEqual(axes, ('x', 'y'))
+            self.assertTrue(self.box.cutting)
+            stopped.extend(pending)
+            return bool(pending)
+
+        self.printer.objects['motor_control'] = SimpleNamespace(
+            wait_stall_queries=answer)
+
+        def fault(stroke):
+            if stroke == 2:
+                pending.append('Stopped: the X motor could not keep up.')
+
+        trace, line = self.cut_log(3, fault=fault, returns=False)
+        self.assertEqual(
+            trace, ['S', 'S', 'Stopped: the X motor could not keep up.'])
+        self.assertIn('not finished, strikes=2 of 3', line)
+
+    def test_a_stall_signal_without_a_fault_ends_the_strikes(self):
+        self.printer.objects['motor_control'] = SimpleNamespace(
+            wait_stall_queries=lambda axes, since: True)
+        self.assertEqual(self.strike(3), ['S', -3.])
+
+    def test_missing_edges_are_logged_not_refused(self):
+        self.configure_cutter()
+        with self.assertLogs(level='INFO') as logs:
+            self.assertTrue(self.box.cut_filament(force=True))
+        self.assertIn('lever edges=0 (2 expected)', '\n'.join(logs.output))
+
+    def test_cut_counter_is_saved(self):
+        self.strike(1)
+        self.strike(3)
+        with open(self.box.store.path) as stream:
+            self.assertEqual(
+                json.load(stream)['runtime']['cut_count'], 2)
+        with mock.patch.object(
+                self.box.store, 'save', side_effect=OSError('disk full')):
+            self.assertEqual(self.strike(1), ['S', -3.])
+
+    def test_strikes_override_is_for_one_unload(self):
+        gcode = self.printer.gcode
+        used = []
+        with mock.patch.object(
+                self.box.change_engine, 'unload',
+                side_effect=lambda *a, **kw: used.append(
+                    self.box.cut_strikes)) as unload:
+            self.box.cmd_unload(GCodeCommand(
+                gcode, 'BOX_UNLOAD', '', {'STRIKES': '3'}, False))
+            self.box.cmd_unload(GCodeCommand(
+                gcode, 'BOX_UNLOAD', '', {}, False))
+            unload.side_effect = RuntimeError('stopped')
+            with self.assertRaisesRegex(RuntimeError, 'stopped'):
+                self.box.cmd_unload(GCodeCommand(
+                    gcode, 'BOX_UNLOAD', '', {'STRIKES': '2'}, False))
+        self.assertEqual(used, [3, 1])
+        self.assertEqual(self.box.cut_strikes, 1)
+
+    def test_strikes_are_refused_out_of_range_and_by_box_cut(self):
+        gcode = self.printer.gcode
+        self.box.cut_filament = mock.Mock()
+        for handler, strikes in ((self.box.cmd_unload, '0'),
+                                 (self.box.cmd_unload, '4'),
+                                 (self.box.cmd_cut, '3')):
+            with self.subTest(strikes=strikes), mock.patch.object(
+                    self.box.change_engine, 'unload') as unload:
+                with self.assertRaisesRegex(CommandError, 'STRIKES'):
+                    handler(GCodeCommand(
+                        gcode, 'X', '', {'STRIKES': strikes}, False))
+                unload.assert_not_called()
+        self.box.cut_filament.assert_not_called()
 
     def test_stuck_cutter_blocks_completion_after_bounded_retries(self):
         self.configure_cutter()

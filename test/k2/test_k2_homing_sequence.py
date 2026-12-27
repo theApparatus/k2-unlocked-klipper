@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import test_managed_homing
 from test_managed_homing import EventPrinter
 from test_thermal_supervision import config_for
 import gcode
@@ -66,6 +67,7 @@ class K2HomingTest(unittest.TestCase):
             lambda cmd, line, params: params)
         self.native = mock.Mock()
         self.native.has_active_homing_session.return_value = False
+        self.native.finish_xy_fault_abort.return_value = ((), False)
         self.native.cmd_G28.side_effect = self.native_home
         printer.load_object = lambda config, name: self.native
         printer.get_reactor = mock.Mock()
@@ -809,6 +811,15 @@ class K2HomingTest(unittest.TestCase):
             "Homing cancelled", keep_z_enabled=False)
         self.native.end_homing_session.assert_called_once()
 
+    def test_missing_end_of_travel_explains_what_to_check(self):
+        self.printer.objects["motor_control"] = mock.Mock()
+        self.native.cmd_G28.side_effect = RuntimeError(
+            "No trigger on stepper_y after full movement")
+        with self.assertRaisesRegex(
+                RuntimeError, "Homing Y stopped .* touches the door or frame"):
+            self.home("XY")
+        self.native.cmd_G28.assert_called_once()
+
     def test_restores_acceleration_if_backoff_fails(self):
         self.zone.manual_move.side_effect = RuntimeError("move rejected")
         with self.assertRaisesRegex(RuntimeError, "move rejected"):
@@ -816,3 +827,252 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(self.toolhead.set_max_velocities.call_args_list, [
             mock.call(None, 500., None, None),
             mock.call(None, 3000., None, None)])
+
+
+class MotorFaultRetryTest(unittest.TestCase):
+    """Real homing sessions and motor protection with simulated drivers."""
+
+    def setUp(self):
+        test_managed_homing.HomingTests.setUp(self)
+        objects = self.printer.objects
+        objects["pause_resume"].is_paused = False
+        self.homed = ""
+        self.moves = []
+        self.faults = []
+        self.shown = []
+        self.gcode = objects["gcode"]
+        self.gcode.respond_info.side_effect = (
+            lambda msg, **kw: self.shown.append(msg))
+        self.gcode.create_gcode_command.side_effect = (
+            lambda cmd, line, params: params)
+        self.toolhead.get_status.side_effect = (
+            lambda now: {"homed_axes": self.homed})
+        self.toolhead.get_position.return_value = [100., 100., 40., 0.]
+        self.toolhead.get_max_velocity.return_value = (300., 3000.)
+        self.kin.rails = [mock.Mock(), mock.Mock(), mock.Mock()]
+        for rail in self.kin.rails:
+            rail.get_homing_info.return_value = SimpleNamespace(
+                positive_dir=False, position_endstop=0.)
+        self.kin.get_steppers.return_value = [
+            self.printer.steppers["x"], self.printer.steppers["y"]]
+        for stepper in self.printer.steppers.values():
+            stepper.get_dir_inverted.return_value = (0, 0)
+        self.kin.clear_homing_state.side_effect = self.clear_homed
+        self.kin.home.side_effect = self.kinematic_home
+        enables = objects["stepper_enable"]
+        enables.set_motors_enable.side_effect = (
+            lambda names, on: setattr(self.printer.firmware, "xy_enabled", on))
+        enables.motor_off.side_effect = (
+            lambda: setattr(self.printer.firmware, "xy_enabled", False))
+        enables.get_status.side_effect = lambda now: {"steppers": dict.fromkeys(
+            ("stepper_x", "stepper_y"), self.printer.firmware.xy_enabled)}
+        objects["extended_zone_transform"] = mock.Mock()
+        objects["prtouch"] = mock.Mock(home_xy=(175., 175.))
+        objects["heaters"] = mock.Mock()
+        objects["heaters"].lookup_heater.return_value.get_temp.return_value = (
+            25., 0.)
+        self.align = objects["z_align"] = mock.Mock(
+            blow_bed=False, abort_internal=mock.Mock(return_value=False))
+        self.align.get_status.return_value = {"state": "idle"}
+        self.align.is_active.return_value = False
+        self.align.needs_prep.return_value = False
+        self.align.start_prepare.side_effect = (
+            lambda: self.moves.append("bottom"))
+        self.align.prepare_xy_clearance.side_effect = (
+            lambda height: self.moves.append("clearance"))
+        self.align.perform_blocking_rise.side_effect = (
+            lambda travel_at: travel_at[1]())
+        self.printer.load_object = lambda config, name: self.phoming
+        config = config_for(self.printer, "k2_homing_sequence")
+        config.fileconfig.read_dict({"printer": {"kinematics": "corexy"}})
+        self.sequence = load_config(config)
+
+    def clear_homed(self, axes):
+        self.homed = "".join(a for a in self.homed if a not in axes)
+
+    def kinematic_home(self, state):
+        axis = "xyz"[state.get_axes()[0]]
+        self.moves.append(axis)
+        if axis != "z":
+            # The guard reads the drivers before every XY contact.
+            move = SimpleNamespace(endstops=[(None, "stepper_" + axis)])
+            self.control._handle_xy_home_rails_begin(None, [])
+            self.control._guard_xy_homing_move(move)
+        self.homed += axis
+        if self.faults and self.faults[0][0] == axis:
+            _, address, code = self.faults.pop(0)
+            self.printer.firmware.errors[address] = code
+
+    def home(self, axes=""):
+        command = mock.Mock(error=RuntimeError)
+        command.get.side_effect = (
+            lambda key, default: "" if key in axes else default)
+        self.sequence.cmd_G28(command)
+
+    def test_position_fault_clears_and_repeats_the_home_once(self):
+        self.faults = [("y", 0x82, 256)]
+        self.home()
+        self.assertEqual(self.moves,
+                         ["bottom", "y", "x", "bottom", "y", "x", "z"])
+        self.assertEqual(self.homed, "yxz")
+        self.assertEqual(self.printer.firmware.errors, {})
+        self.assertEqual(
+            [msg for msg in self.shown if "start over" in msg],
+            ["The X motor lost its position while homing. The fault has "
+             "cleared, so homing will start over once."])
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_print_start_retry_waits_for_the_bed_before_moving(self):
+        self.printer.objects["print_stats"] = mock.Mock(state="printing")
+        self.align.wait_prepare_complete.side_effect = (
+            lambda: self.moves.append("at bottom"))
+        self.faults = [("y", 0x82, 256)]
+        self.home()
+        self.assertEqual(self.moves, [
+            "bottom", "y", "x", "bottom", "at bottom", "y", "x", "z"])
+
+    def test_fault_reported_by_stall_pin_also_repeats_once(self):
+        home = self.kinematic_home
+
+        def fault_during_y(state):
+            home(state)
+            if self.moves.count("y") == 1:
+                self.printer.firmware.errors[0x82] = 256
+                self.control._reactor_stall_query("x", 1, was_homing=True)
+
+        self.kin.home.side_effect = fault_during_y
+        self.home()
+        self.assertEqual(self.moves,
+                         ["bottom", "y", "bottom", "y", "x", "z"])
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_second_position_fault_stops_with_plain_advice(self):
+        self.faults = [("y", 0x82, 256), ("y", 0x82, 256)]
+        with self.assertRaisesRegex(
+                RuntimeError, "X motor lost its position again after one "
+                "retry. Check that nothing on the printhead touches"):
+            self.home()
+        self.assertEqual(self.moves.count("y"), 2)
+        self.assertEqual(self.homed, "")
+        self.assertFalse(self.printer.firmware.xy_enabled)
+
+    def test_xy_only_home_reestablishes_clearance_before_retry(self):
+        self.faults = [("x", 0x81, 256)]
+        self.home("XY")
+        self.assertEqual(self.moves, ["clearance", "y", "x"] * 2)
+
+    def test_no_retry_without_bed_clearance(self):
+        self.homed = "xyz"
+        self.faults = [("y", 0x82, 256)]
+        stats = self.printer.objects["print_stats"] = mock.Mock()
+        stats.state = "printing"
+        with self.assertRaisesRegex(RuntimeError, "lost its position. Check"):
+            self.home("XY")
+        self.assertEqual(self.moves, ["y", "x"])
+        del self.printer.objects["z_align"]
+        self.moves.clear()
+        self.faults = [("y", 0x82, 256)]
+        with self.assertRaisesRegex(RuntimeError, "lost its position. Check"):
+            self.home("XYZ")
+        self.assertEqual(self.moves, ["y", "x"])
+
+    def test_no_retry_after_failed_bottom_alignment(self):
+        self.align.get_status.return_value = {"state": "error"}
+        self.faults = [("y", 0x82, 256)]
+        with self.assertRaisesRegex(RuntimeError, "lost its position. Check"):
+            self.home("XY")
+        self.assertEqual(self.moves.count("y"), 1)
+
+    def test_no_retry_while_fault_stays_latched(self):
+        self.faults = [("y", 0x82, 256)]
+        reply = self.printer.firmware.reply
+
+        def stuck(packet, **kwargs):
+            before = dict(self.printer.firmware.errors)
+            result = reply(packet, **kwargs)
+            self.printer.firmware.errors.update(before)
+            return result
+
+        self.printer.firmware.reply = stuck
+        with self.assertRaisesRegex(
+                RuntimeError, "could not be cleared. Turn the printer off"):
+            self.home()
+        self.assertEqual(self.moves.count("y"), 1)
+
+    def test_no_retry_for_driver_faults(self):
+        for address, code in ((0x82, 1 << 4), (0x82, 1 << 8 | 1 << 4)):
+            with self.subTest(code=code):
+                self.moves.clear()
+                self.faults = [("y", address, code)]
+                with self.assertRaisesRegex(RuntimeError, "protection fault"
+                                            ) as raised:
+                    self.home()
+                self.assertEqual(self.moves.count("y"), 1)
+                for text in ("Homing stopped because the X motor",
+                             "drew too much current", "Look for plastic",
+                             "then home again", "X error 0x"):
+                    self.assertIn(text, str(raised.exception))
+
+    def test_position_fault_gets_one_set_of_advice(self):
+        self.faults = [("y", 0x82, 256), ("y", 0x82, 256)]
+        with self.assertRaisesRegex(RuntimeError, "after one retry") as raised:
+            self.home()
+        self.assertEqual(str(raised.exception).count("Homing stopped"), 1)
+        self.assertNotIn("\n", str(raised.exception))
+
+    def test_homing_fault_says_which_way_the_head_was_going(self):
+        home = self.kinematic_home
+        where = "Where: while moving toward the front."
+
+        def fault_during_y(state):
+            home(state)
+            self.printer.firmware.errors[0x82] = self.code
+            self.control._reactor_stall_query(
+                "x", 1, was_homing=True, location={"where": where})
+
+        self.kin.home.side_effect = fault_during_y
+        for self.code in (256, 1 << 4):
+            with self.subTest(code=self.code):
+                with self.assertRaises(RuntimeError) as raised:
+                    self.home()
+                self.assertEqual(str(raised.exception).count(where), 1)
+                self.assertEqual(
+                    self.control.get_status()["last_fault"], {"where": where})
+
+    def test_no_retry_after_user_stop(self):
+        def cancel():
+            self.printer.send_event("pause_resume:cancel_requested")
+
+        def force_stop():
+            self.phoming.request_homing_abort(
+                "Webhook force-stop aborted homing",
+                detail={"source": "force_stop_homing_extra"})
+
+        for stop in (cancel, force_stop):
+            with self.subTest(stop=stop.__name__):
+                self.moves.clear()
+                self.printer.send_event("pause_resume:cancelled")
+                self.faults = [("y", 0x82, 256)]
+                motor_off = self.printer.objects["stepper_enable"].motor_off
+                off = motor_off.side_effect
+
+                def stop_during_cleanup():
+                    off()
+                    stop()
+
+                motor_off.side_effect = stop_during_cleanup
+                with self.assertRaises(RuntimeError):
+                    self.home()
+                motor_off.side_effect = off
+                self.assertEqual(self.moves.count("y"), 1)
+        self.printer.send_event("pause_resume:cancelled")
+        self.moves.clear()
+        self.faults = [("y", 0x82, 256)]
+        self.home()
+        self.assertEqual(self.moves.count("y"), 2)
+
+    def test_no_retry_once_z_homing_started(self):
+        self.faults = [("z", 0x82, 256)]
+        with self.assertRaisesRegex(RuntimeError, "active at homing end"):
+            self.home()
+        self.assertEqual(self.moves.count("z"), 1)

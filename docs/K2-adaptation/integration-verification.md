@@ -31,6 +31,31 @@ git diff --check
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
+## Virtual CFS integration
+
+The K2 unittest suite includes a local pseudo-terminal test for CFS status
+frames. On Linux, run the longer four-controller test from the repository
+root in the Klipper Python environment. Use the host simulator dictionary
+from the CI build or build it in a clean checkout with no local MCU config.
+
+```sh
+cp test/configs/hostsimulator.config .config
+make olddefconfig
+make
+python3 test/k2/virtual_cfs.py out/klipper.dict
+```
+
+The test starts Klippy with a temporary configuration and queries its Unix
+socket. Both MCU output streams go to temporary files. The serial worker
+communicates with four simulated CFS units on one pseudo-terminal. The
+test checks an unsupported four-byte status, recovery to six-byte replies,
+slot numbering, competing hub lanes and conflict clearance. It fails on
+unexpected CFS requests and transport errors. Allow about 30 seconds for
+the normal polling intervals.
+
+This exercises the Klippy host, serial worker and published CFS status.
+It does not emulate MCU timing, real filament transport or motor behavior.
+
 ## Printer status messages
 
 Klipper owns printer-operation wording in `display_status.message`, shared by

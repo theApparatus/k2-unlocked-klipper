@@ -22,7 +22,7 @@ import re
 import struct
 import time
 from dataclasses import asdict, dataclass
-from extras import motion_limits, serial_485
+from extras import fault_location, motion_limits, serial_485
 from functools import partial
 from pathlib import Path
 from typing import Iterable
@@ -393,6 +393,200 @@ def format_fault_detail(axis_label: str, detail: dict) -> str:
             "err=%d warn=%d" % (decoded["error_code"], decoded["warning_code"])
         )
     return "%s: %s" % (axis_label, "; ".join(parts))
+
+
+# What each fault bit means for the owner, and which check it calls for.
+ERROR_ADVICE = (
+    (1 << 8, "could not keep up", "blocked"),
+    (0b111 << 2, "drew too much current", "blocked"),
+    (0b11, "had an encoder error", "cable"),
+    (0b11 << 11, "reported a phase connection problem", "cable"),
+    (0b100110 << 8, "failed a self-check", "cable"),
+    (0b111 << 5, "reported a speed or position outside the limits", "speed"),
+)
+WARNING_ADVICE = (
+    (1 << 0, "reported a communication error", "cable"),
+    (1 << 1, "reported a low supply voltage", "supply"),
+    (1 << 2, "reported overheating", "heat"),
+)
+# Most useful first. A message shows at most two checks and a way to recover.
+FAULT_CHECKS = (
+    ("blocked", "Look for plastic, a raised plate, or a head part hitting the "
+     "door or frame."),
+    ("cutter lever", "Check the cutter lever moves freely and springs back."),
+    ("under bed", "Look under the bed for anything in the way."),
+    ("cable", "Turn the printer off, then check the %s motor cable and "
+     "connector."),
+    ("speed", "Lower the print speed or acceleration if you raised it."),
+    ("supply", "Have the power supply and its wiring checked."),
+    ("heat", "Let the printer cool. Check that its fans turn and its vents "
+     "are clear."),
+    ("cutter jam", "Clear any filament or plastic jammed in the cutter."),
+    ("belts", "Check the belts for rubbing or fraying."),
+    ("unknown", "Note this message. Look for anything blocking the head or "
+     "bed."),
+)
+RECOVER_RESTART = "Clear the bed, restart firmware, then home."
+RECOVER_HOME = "Clear the bed, then home again."
+RECOVER_POWER = "Clear the bed, turn the printer off and on, then home."
+IF_REPEATED = " If it returns, stop; share klippy.log."
+CRASH_REPORT_KEY = "k2_motor_crash_report"
+CRASH_PLACE_KEY = "k2_motor_crash_place"
+MESH_BUMP_LIMIT = 0.5
+
+
+def find_mesh_bump(mesh):
+    """The probed point standing furthest above its neighbours, or None."""
+    rows = mesh.get("probed_matrix") or []
+    if len(rows) < 3 or len(rows[0]) < 3:
+        return None
+    best = None
+    for j, row in enumerate(rows):
+        for i, height in enumerate(row):
+            near = sorted(
+                rows[b][a]
+                for a, b in ((i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1))
+                if 0 <= b < len(rows) and 0 <= a < len(row)
+            )
+            rise = height - near[len(near) // 2]
+            if rise > MESH_BUMP_LIMIT and (best is None or rise > best[0]):
+                low, high = mesh["mesh_min"], mesh["mesh_max"]
+                best = (
+                    rise,
+                    low[0] + i * (high[0] - low[0]) / (len(row) - 1),
+                    low[1] + j * (high[1] - low[1]) / (len(rows) - 1),
+                )
+    return best
+
+
+def _motor_name(axis):
+    return "extruder" if axis == EXTRUDER_AXIS else axis.upper()
+
+
+def _describe_motor(detail):
+    """Return what one motor reported and the checks that calls for."""
+    if detail.get("signal_only"):
+        return "also signalled a fault", set()
+    error = int(detail.get("error_code") or 0)
+    warning = int(detail.get("warning_code") or 0)
+    said, checks = [], set()
+    for code, table, unknown in (
+            (error, ERROR_ADVICE, "reported unknown fault 0x%X"),
+            (warning, WARNING_ADVICE, "reported unknown warning 0x%X")):
+        for mask, text, check in table:
+            if code & mask:
+                said.append(text)
+                checks.add(check)
+                code &= ~mask
+        if code:
+            said.append(unknown % code)
+            checks.add("unknown")
+    if not said:
+        said.append("switched off without giving a reason"
+                    if detail.get("driver_off")
+                    else "gave no readable status")
+        checks.add("unknown")
+    if len(said) > 2:
+        said[1:] = ["had other faults"]
+    return " and ".join(said), checks
+
+
+def describe_motor_faults(faults):
+    """Say what the motors reported, with the checks to suggest per axis."""
+    motors, checks = {}, {}
+    for axis, detail in sorted(faults.items(), key=lambda item: (
+            bool(item[1].get("signal_only")), item[0])):
+        said, checks[axis] = _describe_motor(detail)
+        motors.setdefault(said, []).append(_motor_name(axis))
+    clauses = [
+        "the %s motor%s %s" % (
+            " and ".join(filter(None, (", ".join(names[:-1]), names[-1]))),
+            "s" if len(names) > 1 else "", said)
+        for said, names in motors.items()
+    ]
+    return "; ".join(clauses) or "a motor gave no readable status", checks
+
+
+def format_fault_codes(faults):
+    return "Codes: " + (", ".join(
+        "%s not read" % axis.upper() if detail.get("signal_only")
+        else "%s not readable" % axis.upper() if detail.get("unverified")
+        else "%s error 0x%X warning 0x%X" % (
+            axis.upper(), int(detail.get("error_code") or 0),
+            int(detail.get("warning_code") or 0))
+        for axis, detail in sorted(faults.items())) or "none")
+
+
+def _choose_checks(checks, limit=2, at_cutter=False):
+    needed = set().union(*checks.values()) if checks else {"unknown"}
+    if "blocked" in needed:
+        moving = {axis[0] for axis, kinds in checks.items()
+                  if "blocked" in kinds}
+        needed.discard("unknown")
+        if "z" in moving:
+            needed.add("under bed")
+        if at_cutter:
+            needed.discard("blocked")
+            needed.update(("cutter lever", "cutter jam"))
+        elif moving & {"x", "y"}:
+            needed.add("belts")
+        else:
+            needed.discard("blocked")
+    cables = " and ".join(_motor_name(axis) for axis, kinds in checks.items()
+                          if "cable" in kinds)
+    chosen = [(kind, text % cables if kind == "cable" else text)
+              for kind, text in FAULT_CHECKS if kind in needed][:limit]
+    # The printer has to be off for the cable check, so it comes last.
+    chosen.sort(key=lambda item: item[0] == "cable")
+    return chosen
+
+
+def explain_motor_faults(faults, lead, recover, hint="", where=""):
+    """Explain a stop: what happened, then at most three things to do."""
+    said, checks = describe_motor_faults(faults)
+    first = "%s %s." % (lead, said)
+    if not checks or any(kinds == {"unknown"} for kinds in checks.values()):
+        first += " The cause is unknown."
+    lines = [first] + ([where] if where else [])
+    if any(axis.startswith("z") for axis in faults):
+        lines.append("Keep hands clear: the bed may drop.")
+    at_cutter = where.startswith(fault_location.AT_CUTTER)
+    chosen = _choose_checks(checks, at_cutter=at_cutter)
+    steps = [text + (hint if kind == "blocked" else "")
+             for kind, text in chosen]
+    if any(kind == "cable" for kind, _text in chosen):
+        recover = "Clear the bed, turn the printer on, then home."
+    if any(kind == "cutter lever" for kind, _text in chosen):
+        steps.append(recover + " If it returns, run cutter calibration.")
+    else:
+        steps.append(recover + IF_REPEATED)
+    lines.extend("%d. %s" % item for item in enumerate(steps, 1))
+    return "\n".join(lines)
+
+
+def explain_homing_fault(faults, technical, recover=RECOVER_HOME, where=""):
+    return "%s\nDetails: %s. %s" % (
+        explain_motor_faults(
+            faults, "Homing stopped because", recover, where=where),
+        technical, format_fault_codes(faults))
+
+
+def explain_motor_warning(warnings):
+    said, checks = describe_motor_faults(warnings)
+    return "%s. When the printer is idle: %s" % (
+        said[0].upper() + said[1:],
+        " ".join(text for _kind, text in _choose_checks(checks)))
+
+
+def explain_extruder_fault(faults):
+    said, checks = describe_motor_faults(faults)
+    kinds = set().union(*checks.values())
+    advice = "" if "unknown" not in kinds else " The cause is unknown."
+    if kinds != {"cable"}:
+        advice += (" Check for tangled filament or a clogged nozzle before "
+                   "continuing.")
+    return "%s.%s If it repeats, turn the printer off and check the " \
+        "extruder motor cable." % (said[0].upper() + said[1:], advice)
 
 
 def format_fault_summary(
@@ -3236,6 +3430,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self.auto_retry = True
         self.cut_pos_offset = self.config_model.cut_pos_offset
         self.position_min_cut_x = -10.0
+        self.last_fault = None
         self.cut_state = False
         self.is_check_cut_pos_start = False
         self.motor_error_code = {}
@@ -3247,6 +3442,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.motor_warning_code[num] = 0
             self.motor_warning_code[str(num)] = 0
         self._stall_last_event = {axis: 0.0 for axis in AXIS_TO_NUM_MAP}
+        self._stall_queries = 0  # signals whose motor has not answered yet
         self._homing_move_depth = 0
         self._xy_home_pass = {}
         self._xy_direction_sample = None
@@ -4401,6 +4597,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 "Motor control startup succeeded on attempt %d."
                 % (self._startup_auto_retry_count + 1,)
             )
+            self._repeat_crash_report()
             return self.reactor.NEVER
         step_name, step_fn = steps[self._startup_step_index]
         try:
@@ -4551,7 +4748,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._handle_shutdown()
         if (reason in ("reader_error", "send_error")
                 and not self.printer.is_shutdown()):
-            self.printer.invoke_shutdown("Motor bus disconnected: %s" % reason)
+            self.printer.invoke_shutdown(
+                "The printer stopped because it lost contact with the motor "
+                "controllers. The cause is unknown.\n"
+                "1. Turn the printer off, then check the motor cables and "
+                "connectors.\n"
+                "2. Clear the bed, turn the printer on, then home.%s\n"
+                "Details: Motor bus disconnected: %s" % (IF_REPEATED, reason))
 
     def _handle_shutdown(self):
         self.is_ready = False
@@ -4952,9 +5155,11 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         except Exception as error:
             _klog("xy homing preflight query failed axis=%s pass=%d",
                   axis, pass_number, level=logging.exception)
-            raise self.printer.command_error(
+            unread = self._unverified_fault_detail(axis, "homing", error)
+            raise self.printer.command_error(explain_homing_fault(
+                {name: unread["axes"][axis] for name in ("x", "y")},
                 "XY motor preflight query failed before %s homing pass %d: %s"
-                % (axis.upper(), pass_number, error)) from error
+                % (axis.upper(), pass_number, error))) from error
         _klog("xy homing preflight axis=%s pass=%d enabled=%s "
               "drivers=%s protection=%s", axis, pass_number,
               {name: enabled.get("stepper_" + name)
@@ -4967,17 +5172,25 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                       "error_code": protections[name]["error_code"],
                       "warning_code": protections[name]["warning_code"]}
                for name in ("x", "y")})
+        faults = {name: protections[name] for name in ("x", "y")
+                  if protections[name]["has_error"]}
+        homing = self.printer.lookup_object("homing", None)
+        if faults and hasattr(homing, "note_xy_position_fault"):
+            homing.note_xy_position_fault(faults)
         for name in ("x", "y"):
             state = controls[name]
             if (not state["controller_enabled"]
                     or not state["driver_enabled"]):
-                raise self.printer.command_error(
+                raise self.printer.command_error(explain_homing_fault(
+                    faults or {name: {**protections[name],
+                                      "driver_off": True}},
                     "%s motor driver is off before %s homing pass %d"
-                    % (name.upper(), axis.upper(), pass_number))
+                    % (name.upper(), axis.upper(), pass_number)))
             if protections[name]["has_error"]:
-                raise self.printer.command_error(
+                raise self.printer.command_error(explain_homing_fault(
+                    faults,
                     "%s motor protection fault before %s homing pass %d"
-                    % (name.upper(), axis.upper(), pass_number))
+                    % (name.upper(), axis.upper(), pass_number)))
         # First X contact follows Y contact; a Y stall may still be latched.
         # A second contact may retain the first contact's stall on either
         # CoreXY motor. Neither is evidence of a stale stall.
@@ -5047,9 +5260,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         if homing is None or not hasattr(homing, "request_motor_fault_abort"):
             # Until managed homing is installed, stop rather than allowing
             # an active homing move to continue with a known motor fault.
-            self.printer.invoke_shutdown(
-                "Motor protection fault during homing: %s" % detail
-            )
+            self._shutdown_for_fault(
+                detail, self._active_error_details(detail))
             return True
         homing.request_motor_fault_abort(detail)
         return True
@@ -5355,6 +5567,78 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self._format_fault_summary(fault_details),
         )
 
+    def _explain_motor_fault(self, detail, errors: dict[str, dict]) -> str:
+        """What stopped the printer and what to check, in plain words.
+
+        Every reading is optional: a report must never delay the shutdown.
+        """
+        now = self.reactor.monotonic()
+
+        def status(name):
+            try:
+                return self.printer.lookup_object(name).get_status(now)
+            except Exception:
+                return {}
+
+        hint = ""
+        if any("blocked" in _describe_motor(item)[1]
+               for axis, item in errors.items() if axis in ("x", "y")):
+            try:
+                bump = find_mesh_bump(status("bed_mesh"))
+            except Exception:
+                bump = None
+            if bump is not None:
+                hint = (" Look at the %.1f mm bump near X%.0f Y%.0f first."
+                        % bump)
+        where = (detail.get("location") or {}).get(
+            "where", fault_location.UNKNOWN)
+        lines = [explain_motor_faults(
+            errors, "Stopped:", RECOVER_RESTART, hint, where)]
+        filename = status("print_stats").get("filename")
+        if filename:
+            lines.append("File: %s" % filename)
+        return "\n".join(lines)
+
+    def _other_signalled_faults(self, errors):
+        """Other motors whose stall signal is active, as already known here.
+
+        Their fault codes are not read: that would delay the shutdown.
+        """
+        now = self.reactor.monotonic()
+        return {
+            axis: {"signal_only": True}
+            for axis, active in self.stall_monitor.read_all().items()
+            if active and axis in KINEMATIC_AXES and axis not in errors
+            and now - self._stall_last_event.get(axis, 0.) < 1.
+        }
+
+    def _shutdown_for_fault(self, detail, errors):
+        msg = self._runtime_fault_message(
+            detail, tuple(sorted(errors)), errors, during_homing=False
+        )
+        try:
+            errors = {**self._other_signalled_faults(errors), **errors}
+            report = self._explain_motor_fault(detail, errors)
+            # Kept across RESTART and FIRMWARE_RESTART, which clear the
+            # shutdown message. klippy.log has it after a power cycle.
+            start_args = self.printer.get_start_args()
+            start_args[CRASH_REPORT_KEY] = report
+            start_args[CRASH_PLACE_KEY] = self.last_fault
+            msg = "%s\nDetails: %s. %s" % (
+                report, msg, format_fault_codes(errors))
+        except Exception:
+            _klog("crash report failed", level=logging.exception)
+        self.printer.invoke_shutdown(msg)
+
+    def _repeat_crash_report(self):
+        start_args = self.printer.get_start_args()
+        self.last_fault = start_args.pop(CRASH_PLACE_KEY, self.last_fault)
+        report = start_args.pop(CRASH_REPORT_KEY, None)
+        if report:
+            self.gcode.respond_raw(
+                "!! Before this restart: " + " ".join(report.splitlines())
+            )
+
     def _emit_runtime_warning(
         self,
         detail: dict,
@@ -5372,7 +5656,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             status_text=status_text,
         )
         _klog("warning-only: %s", msg, level=logging.warning)
-        self.gcode.respond_raw("!! %s" % msg)
+        self.gcode.respond_raw("!! %s (%s. %s)" % (
+            explain_motor_warning(warnings), msg,
+            format_fault_codes(warnings)))
 
     def _recoverable_fault_subject(self, axes) -> str:
         axes = tuple(axes)
@@ -5422,7 +5708,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self._format_fault_summary(fault_details),
         )
         try:
-            self.gcode.respond_raw(f"!! {err_msg}")
+            self.gcode.respond_raw("!! %s (%s. %s)" % (
+                explain_extruder_fault(fault_details), err_msg,
+                format_fault_codes(fault_details)))
         except Exception:
             _klog(
                 "failed emitting raw recoverable fault error",
@@ -5578,8 +5866,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         if detail.get("active") and detail.get("has_error"):
             self._update_fault_state(axis, detail)
             raise gcmd.error(
-                "Resume blocked: extruder fault still latched after clear: %s"
-                % self._format_fault_summary({axis: detail})
+                "Resume blocked. %s (extruder fault still latched after "
+                "clear: %s)" % (explain_extruder_fault({axis: detail}),
+                                self._format_fault_summary({axis: detail}))
             )
         if detail.get("active"):
             self._emit_runtime_warning(
@@ -5649,16 +5938,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 eventtime, tuple(sorted(errors)), during_startup=True
             )
             return
+        if shutdown_errors and not self.printer.is_shutdown():
+            # Homing faults too: their message carries the same "where" line.
+            self.last_fault = detail.get("location")
         if recover_errors:
             self._handle_runtime_recoverable_fault(detail, recover_errors)
         if shutdown_errors and not during_homing:
-            msg = self._runtime_fault_message(
-                detail,
-                tuple(sorted(shutdown_errors)),
-                shutdown_errors,
-                during_homing=False,
-            )
-            self.printer.invoke_shutdown(msg)
+            self._shutdown_for_fault(detail, shutdown_errors)
             return
         if during_homing and shutdown_errors:
             homing_detail = {
@@ -5703,6 +5989,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             **self._transport_ready_status(),
             "is_homing": self.is_homing,
             "motor_ready": self.is_ready and self.motor_params_init,
+            "last_fault": self.last_fault,
         }
 
     def note_stall_pin_event(self, axis: str, active: int, eventtime: float):
@@ -5726,13 +6013,14 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         if eventtime - last < STALL_EVENT_MIN_INTERVAL:
             return
         self._stall_last_event[axis] = eventtime
+        was_homing = self._is_homing_context_active()
+        location = self._locate_fault(axis, eventtime, was_homing)
         _klog(
             "stall pin event axis=%s active=%s",
             axis,
             active,
             level=logging.warning,
         )
-        was_homing = self._is_homing_context_active()
         if not was_homing:
             try:
                 self.printer.send_event(
@@ -5743,8 +6031,39 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     "PLR protection listener failed", level=logging.exception
                 )
         callback = partial(
-            self._reactor_stall_query, axis, active, was_homing=was_homing)
-        self.reactor.register_async_callback(lambda eventtime: callback())
+            self._reactor_stall_query, axis, active, was_homing=was_homing,
+            location=location)
+
+        def query(_eventtime):
+            try:
+                callback()
+            finally:
+                self._stall_queries -= 1
+
+        self._stall_queries += 1
+        self.reactor.register_async_callback(query)
+
+    def wait_stall_queries(self, axes, since, timeout=2.0):
+        """Let pending stall queries finish; a real fault shuts down here.
+
+        Returns whether one of the axes signalled a stall after since.
+        """
+        deadline = self.reactor.monotonic() + timeout
+        while self._stall_queries and not self.printer.is_shutdown():
+            if self.reactor.monotonic() >= deadline:
+                return True
+            self.reactor.pause(self.reactor.monotonic() + 0.02)
+        return any(self._stall_last_event[axis] >= since for axis in axes)
+
+    def _locate_fault(self, axis, eventtime, homing):
+        # Take this before the bus query, which can take long enough for the
+        # planned motion to move on.
+        try:
+            sample = fault_location.capture(self.printer, eventtime, homing)
+            return fault_location.locate(self.printer, sample, (axis,))
+        except Exception:
+            _klog("fault location unavailable", level=logging.exception)
+            return None
 
     def _unverified_fault_detail(
         self, axis: str, source: str, exc: Exception
@@ -5770,15 +6089,18 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         source: str,
         exc: Exception,
         during_homing: bool | None = None,
+        location: dict | None = None,
     ):
         detail = self._unverified_fault_detail(axis, source, exc)
+        detail["location"] = location
         self._update_fault_state(axis, detail["axes"][axis])
         self._handle_active_fault(
             detail, self.reactor.monotonic(), during_homing=during_homing
         )
 
     def _reactor_stall_query(
-        self, axis: str, active: int, was_homing: bool = False
+        self, axis: str, active: int, was_homing: bool = False,
+        location: dict | None = None,
     ):
         if not active or self.printer.is_shutdown():
             return
@@ -5804,7 +6126,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             )
             if self._group_has_active_fault(singleton):
                 self._handle_active_fault(
-                    singleton,
+                    {**singleton, "location": location},
                     self.reactor.monotonic(),
                     during_homing=during_homing,
                 )
@@ -5816,7 +6138,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 level=logging.exception,
             )
             self._handle_unverified_axis_fault(
-                axis, source, exc, during_homing=during_homing
+                axis, source, exc, during_homing=during_homing,
+                location=location,
             )
 
     def _protection_poll_handler(self, eventtime):

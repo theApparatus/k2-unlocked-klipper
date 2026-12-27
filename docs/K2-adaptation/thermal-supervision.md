@@ -36,6 +36,8 @@ Pause-policy faults pause an active print and warn otherwise. Warning repeats
 are bounded by `repeat_warn_seconds`. Fan object names, displayed names and
 policy lists must match the companion printer profile. Policy lists cannot
 overlap. `FAN_FEEDBACK_STATUS` and `fan_feedback/status` expose the readings.
+The `fan_feedback` status object also has `stalled`, the fan objects whose
+stall is confirmed. It is empty again once a fan recovers or is turned off.
 
 ## Circulation and manual ventilation
 

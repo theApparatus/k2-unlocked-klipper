@@ -30,7 +30,9 @@ class XYHomingGuardTest(unittest.TestCase):
             lambda names, on: self.enabled.update({name: on for name in names}))
         self.toolhead = mock.Mock()
         self.printer = mock.Mock(command_error=RuntimeError)
-        self.printer.lookup_object.side_effect = lambda name: {
+        self.homing = mock.Mock()
+        self.printer.lookup_object.side_effect = lambda name, *default: {
+            "homing": self.homing,
             "stepper_enable": self.stepper_enable,
             "toolhead": self.toolhead,
         }[name]
@@ -101,9 +103,22 @@ class XYHomingGuardTest(unittest.TestCase):
 
     def test_driver_off_blocks_before_motion(self):
         self.states["x"]["driver_enabled"] = False
-        with self.assertRaisesRegex(RuntimeError, "X motor driver is off"):
+        with self.assertRaisesRegex(
+                RuntimeError, "X motor switched off without giving a reason. "
+                "The cause is unknown.[^$]*X motor driver is off"):
             self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._homing_move_depth, 0)
+        # Without a readable fault there is nothing to clear and retry.
+        self.homing.note_xy_position_fault.assert_not_called()
+
+    def test_driver_cut_by_fault_reports_the_faulted_motor(self):
+        self.states["x"]["driver_enabled"] = False
+        self.protection["x"].update(has_error=True, error_code=256)
+        with self.assertRaisesRegex(RuntimeError, "X motor driver is off"):
+            self.control._handle_homing_move_begin(self.move("x"))
+        faults, = self.homing.note_xy_position_fault.call_args.args
+        self.assertEqual({name: item["error_code"]
+                          for name, item in faults.items()}, {"x": 256})
 
     def test_query_failure_is_recoverable_command_error(self):
         class RecoverableError(Exception):
@@ -112,7 +127,8 @@ class XYHomingGuardTest(unittest.TestCase):
         self.targets["x"].control_query.side_effect = RuntimeError(
             "driver offline")
         with self.assertRaisesRegex(
-                RecoverableError, "driver offline"):
+                RecoverableError,
+                "X and Y motors gave no readable status[^$]*driver offline"):
             self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._homing_move_depth, 0)
 

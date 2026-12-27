@@ -215,6 +215,16 @@ class GCodeDispatch:
         self.gcode_handlers = self.ready_gcode_handlers
         self._build_status_commands()
         self._respond_state("Ready")
+    def restrict_commands(self, allowed, refuse):
+        # Refuse every other command until unrestrict_commands(). Handlers
+        # that also work after a shutdown, such as M112, always stay available.
+        self.gcode_handlers = {
+            cmd: (func if cmd in allowed or cmd in self.base_gcode_handlers
+                  else refuse)
+            for cmd, func in self.ready_gcode_handlers.items()}
+    def unrestrict_commands(self):
+        if self.is_printer_ready:
+            self.gcode_handlers = self.ready_gcode_handlers
     # Parse input into commands
     args_r = re.compile('([A-Z_]+|[A-Z*])')
     def _process_commands(self, commands, need_ack=True):
@@ -260,7 +270,15 @@ class GCodeDispatch:
             except:
                 msg = 'Internal error on command:"%s"' % (cmd,)
                 logging.exception(msg)
-                self.printer.invoke_shutdown(msg)
+                self.printer.invoke_shutdown(
+                    'The printer stopped because command "%s" failed '
+                    'unexpectedly. This looks like a software bug, not '
+                    'something you did.\n'
+                    '1. Save klippy.log.\n'
+                    '2. Clear the bed, restart the firmware, then home.\n'
+                    '3. If it happens again, report it and include '
+                    'klippy.log.\n'
+                    'Details: %s' % (cmd, msg))
                 self._respond_error(msg)
                 if not need_ack:
                     raise

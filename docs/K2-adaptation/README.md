@@ -36,6 +36,7 @@ directory. It prunes only regular files with the generated backup names.
 - [PRTouch](prtouch.md): upstream probe API and existing macro compatibility.
 - [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
 - [CFS](cfs.md): filament operations, runout and recovery.
+- [Nozzle brushing](nozzle-brush.md): guided cleaning with a hand-held brush.
 - [Accelerometer](accelerometer.md): modern and legacy sampling protocols.
 - [Cartographer V3](cartographer.md): optional native-USB scanning with a PRTouch Z reference.
 - [Hardware qualification](hardware-qualification.md): operator checks and

@@ -323,10 +323,13 @@ class FanFeedback:
         gcmd.respond_info("\n".join(lines))
 
     def _handle_webhook(self, web_request):
-        web_request.send(self.get_status(None))
+        web_request.send(dict(self.speeds))
 
     def get_status(self, eventtime):
-        return dict(self.speeds)
+        # Stays set after a shutdown, which also stops the poll.
+        stalled = [name for name in self.fan_objects
+                   if self._stall_ticks[name] >= self.confirm_secs]
+        return {**self.speeds, "stalled": stalled}
 
 
 def load_config(config):

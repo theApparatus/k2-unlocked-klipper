@@ -293,6 +293,38 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(len(self.device.writes), 3)
         self.assertEqual(self.bus.get_status(0.)["timeouts"], 3)
 
+    def test_cfs_timeout_also_blocks_retries_and_queued_queries(self):
+        self.device.on_write = None
+        request = transport.build_485_body(1, 8, [0], 255)
+        active = self.bus._submit_request(
+            self.bus._prepare_request(request), .1, 2)
+        self.assertTrue(self.device.written.wait(1.))
+        self.body = transport.build_485_body(1, 8, [1], 255)
+        queued = self.submit()
+        self.assertIsNone(self.result(active))
+        self.assertIsNone(self.result(queued))
+        self.assertEqual(len(self.device.writes), 1)
+        self.bus._handle_disconnect()
+        self.bus._handle_connect()
+        self.device.on_write = self.device.reply
+        self.assertIsNone(self.result(self.submit()))
+        self.body = transport.build_485_body(1, 13, [1, 2], 255)
+        self.assertIsNone(self.result(self.submit()))
+        self.assertEqual(len(self.device.writes), 1)
+        self.body = transport.build_485_body(2, 8, [0], 255)
+        self.assertIsNotNone(self.result(self.submit()))
+        self.assertEqual(self.bus.get_status(0.)["timeouts"], 1)
+
+    def test_invalid_successful_mask_does_not_allow_another_selector(self):
+        for addr, bad in enumerate((b"", b"\x10", b"\x01\x02"), 1):
+            self.device.on_write = lambda wire: self.device.rx.put(
+                transport.build_485_frame(addr, 8, bad))
+            self.body = transport.build_485_body(addr, 8, [0], 255)
+            self.assertIsNotNone(self.result(self.submit()))
+            self.body = transport.build_485_body(addr, 8, [1], 255)
+            self.assertIsNone(self.result(self.submit()))
+        self.assertEqual(len(self.device.writes), 3)
+
     def test_reader_recovers_incomplete_frame_on_empty_reads(self):
         expected = transport.build_485_frame(1, 0x0a)
         self.bus.frame_timeout = .02

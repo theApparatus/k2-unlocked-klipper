@@ -10,14 +10,17 @@ import json
 import math
 import uuid
 
+from extras.nozzle_brush import BUSY as BRUSH_BUSY
+
 API_VERSION = 1
-API_REVISION = 0
+API_REVISION = 1
 RESULT_LIMIT = 32
 PROFILE_FIELDS = {"material": 64, "color": 9, "brand": 128, "name": 128}
 READ_ONLY_FIELDS = (
     "spoolman_id", "rfid_reserve", "rfid_identified", "target_temperature",
 )
 UNSUPPORTED_FIELDS = ("temperature_min", "temperature_max", "pressure_advance")
+FILAMENT_OPERATIONS = ("load", "unload", "release")
 TERMINAL = frozenset(("succeeded", "failed", "cancelled", "waiting_for_user"))
 
 
@@ -116,13 +119,13 @@ class CFSAPI:
             )
         return value
 
-    def require_manual_operation(self):
+    def require_manual_operation(self, needs_cfs=True):
         """Shared readiness gate for API and G-code filament controls."""
         if self.printer.is_shutdown():
             raise APIError(
                 "not_ready", "The printer has shut down. Check its alert."
             )
-        if not self.box.drivers_ready:
+        if needs_cfs and not self.box.drivers_ready:
             raise APIError(
                 "not_ready",
                 "The printer is still checking the CFS. Wait for the slots to "
@@ -134,6 +137,8 @@ class CFSAPI:
                 "printing",
                 "Pause the print before changing filament or scanning RFID.",
             )
+        if self.box.brush.stage != "idle":
+            raise APIError("busy", BRUSH_BUSY)
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
@@ -275,7 +280,8 @@ class CFSAPI:
     def submit(self, request):
         self._schema(
             request,
-            ("request_id", "operation", "slot", "temperature", "topology"),
+            ("request_id", "operation", "slot", "temperature", "topology",
+             "cfs_only"),
         )
         request_id = request.get("request_id")
         existing = self._record(request_id)
@@ -290,15 +296,23 @@ class CFSAPI:
                 "and try again.",
             )
         kind = request.get("operation")
-        if kind not in ("rfid_refresh", "load", "unload"):
+        if kind != "rfid_refresh" and kind not in FILAMENT_OPERATIONS:
             raise APIError(
                 "unsupported_operation", "Unsupported CFS operation"
             )
         self._check_topology(request.get("topology"))
-        slot = self._slot(request.get("slot"), loaded=kind == "unload")
+        slot = self._slot(
+            request.get("slot"), loaded=kind in ("unload", "release")
+        )
+        if kind == "release" and slot is not None:
+            raise APIError("invalid_slot", "Release needs the loaded slot")
+        if "cfs_only" in request and (
+            kind != "release" or type(request["cfs_only"]) is not bool
+        ):
+            raise APIError("invalid_request", "Invalid cfs_only")
         if kind == "rfid_refresh" and not self.box.is_physical_slot(slot):
             raise APIError("invalid_slot", "RFID requires a physical slot")
-        self.require_manual_operation()
+        self.require_manual_operation(needs_cfs=kind != "release")
         temperature = request.get("temperature")
         if temperature is not None:
             if kind == "rfid_refresh":
@@ -346,7 +360,7 @@ class CFSAPI:
         operation = self.box.change_engine.operation
         if (
             record["started"]
-            and record["request"]["operation"] in ("load", "unload")
+            and record["request"]["operation"] in FILAMENT_OPERATIONS
             and operation is not None
             and operation is not record["native_before"]
         ):
@@ -362,6 +376,10 @@ class CFSAPI:
             raise RequestCancelled("CFS API cancellation requested")
 
     def _context(self, record):
+        if record["request"]["operation"] == "release":
+            # Works without the CFS, so losing it does not end the request.
+            self.box.check_operation_abort(None)
+            return
         self._check_topology(record["context"])
         self.box.check_operation_abort(record["fault_generation"])
 
@@ -376,10 +394,10 @@ class CFSAPI:
                 if record["state"] != "accepted":
                     return
                 self._context(record)
-                self.require_manual_operation()
+                kind = record["request"]["operation"]
+                self.require_manual_operation(needs_cfs=kind != "release")
                 record.update(state="running", started=True)
                 record["native_before"] = self.box.change_engine.operation
-                kind = record["request"]["operation"]
                 if kind == "rfid_refresh":
                     self._rfid(record)
                 else:
@@ -425,6 +443,15 @@ class CFSAPI:
         engine.service_temperature_floor = record["request"].get("temperature")
         try:
             command = self.gcode.create_gcode_command("BOX_API", "BOX_API", {})
+            if record["request"]["operation"] == "release":
+                report, by_hand = engine.release(
+                    command, cfs_only=record["request"].get("cfs_only", False)
+                )
+                self._finish(
+                    record, "succeeded",
+                    result={"message": report, "pull_by_hand": by_hand},
+                )
+                return
             if record["request"]["operation"] == "load":
                 result = engine.select_slot(
                     command, record["slot"], flush=True
@@ -544,6 +571,12 @@ class CFSAPI:
 
     def _connection_lost(self, *args):
         record = self.records.get(self.active)
+        if (
+            record is not None
+            and record["request"]["operation"] == "release"
+            and not self.printer.is_shutdown()
+        ):
+            return
         if record is not None and not record["terminal"]:
             metadata = record["state"] == "resolving_metadata"
             record["uncertain"] = record["started"]
@@ -578,7 +611,7 @@ class CFSAPI:
         if (
             not record["terminal"]
             and record["started"]
-            and record["request"]["operation"] in ("load", "unload")
+            and record["request"]["operation"] in FILAMENT_OPERATIONS
             and operation is not None
             and operation is not record["native_before"]
         ):
@@ -600,7 +633,7 @@ class CFSAPI:
             ),
             "active_request_id": self.active,
             "capabilities": {
-                "operations": ["rfid_refresh", "load", "unload"],
+                "operations": ["rfid_refresh", *FILAMENT_OPERATIONS],
                 "profile_write": [*PROFILE_FIELDS, "target_temp"],
                 "profile_read_only": list(READ_ONLY_FIELDS),
                 "profile_unsupported": list(UNSUPPORTED_FIELDS),

@@ -37,6 +37,14 @@ EXTERNAL_WAIT = 30.0
 SENSOR_POLL = 0.1
 TEMP_TOLERANCE = 2.0
 UNLOAD_TIP_MM = 2.0
+# BOX_RELEASE backs the extruder out in slow steps until the sensor clears, up
+# to RELEASE_BACK_MM. While the CFS holds the other end, the extruder never
+# gets more than RELEASE_SLIP_MM ahead of what the CFS took up: further turning
+# only grinds the filament or packs it into the tube.
+RELEASE_BACK_MM = 200.0
+RELEASE_SLIP_MM = 40.0
+RELEASE_STEP_MM = 20.0
+RELEASE_SPEED = 600.0
 LOOSE_TEMP_FLOOR = 5.0
 TEMP_POLL = 0.5
 LONG_TEMP_WAIT = 5.0
@@ -942,6 +950,220 @@ class BoxChangeEngine:
                     self.gcode.run_script_from_command("M104 S0")
                     message = "%s. Heater off." % message.rstrip(".")
                 raise gcmd.error("[CFS]: " + message)
+
+    def release(self, gcmd, cfs_only=False):
+        """Let go of filament that will not unload, and say what is known.
+
+        Unlike unload(), this carries on past a CFS fault or a lost CFS, and
+        a sensor that still sees filament is a result, not a failure. It
+        never feeds forward. It never cuts: a jammed cutter would stop the
+        printer, and a second cut after an unfinished one can leave a loose
+        piece.
+
+        cfs_only finishes after the user pulled the filament out of the
+        printhead. It refuses unless the sensor there is clear, so nothing
+        heats and only the CFS moves.
+
+        Returns the report, and whether the CFS can pull the rest once the
+        user has pulled the filament out of the printhead.
+        """
+        try:
+            try:
+                report, by_hand = self._release(gcmd, cfs_only)
+            finally:
+                self._op_end()
+                self.gcode.run_script_from_command("M104 S0")
+        except Exception as exc:
+            message = box_protocol.format_failed("Release", exc)
+            raise gcmd.error("[CFS]: %s. Heater off." % message.rstrip("."))
+        self._info(gcmd, report)
+        self._info(gcmd, "The nozzle heater is off.")
+        return report, by_hand
+
+    def _release(self, gcmd, cfs_only):
+        box = self.box
+        live = self._release_state()
+        source = None if live is None else live.loaded_slot
+        if source is None or live.conflict is not None:
+            source = box.path_owner
+        physical = box.is_physical_slot(source)
+        # Read now: this clears once the printhead sensor does.
+        cut_unfinished = box.cut_unfinished
+        detected, _error = box.get_filament_sensor_state()
+        if cfs_only and detected is not False:
+            raise RuntimeError(
+                "Pull the filament out at the printhead first")
+        self._op_start(
+            "unload", source, None,
+            ["unload"] if detected is False else ["heat", "unload"],
+        )
+        self._info(gcmd, "Releasing filament.")
+        if detected is not False:
+            self._remember_hotend_filament(source)
+            request = ChangeRequest(
+                target=None, source=source, flush=False, print_context=False,
+            )
+            self._start_heat_home_and_wait(
+                gcmd, self._purge_temperature(source, None), None, request,
+                park_at_chute=True,
+            )
+        self._check_abort(None)
+        if self._is_print_paused():
+            # RESUME must not print with whatever is left of this filament.
+            self.pause_retract = None
+            self.block_resume(
+                "The filament was released.", automatic=False,
+                action=LOAD_SLOT_ACTION,
+            )
+        backed, followed, pull = 0.0, 0.0, None
+        with box._operation(), box.printhead_sensor_off():
+            if physical:
+                # A tracking CFS would push more filament in behind this.
+                box.release_tail(source)
+            try:
+                if detected is not False:
+                    self.purge_retract_pending = self.external_confirmed = False
+                    if box.is_valid_slot(source):
+                        # Loading this slot again must refill the hotend.
+                        box.mark_hotend_feed_pending(source)
+                    self._op_step("unload", total_mm=RELEASE_BACK_MM)
+                    backed, followed = self._release_back_out(
+                        source, held=source != box.external_slot)
+                # An enabled motor holds the filament between the gears. Nothing
+                # from here to the end of the pull turns it back on.
+                self._release_extruder()
+                if physical:
+                    pull = box.release_pull(source, full=not cut_unfinished)
+                    if (detected is not False and pull[0]
+                            and box.get_filament_sensor_state()[0]):
+                        # A loose piece: no filament is left behind it to jam.
+                        backed += self._release_back_out(
+                            source, held=False)[0]
+                        self._release_extruder()
+            finally:
+                if physical:
+                    box.release_tail(source)
+        final = self._release_state()
+        detected, _error = box.get_filament_sensor_state()
+        empty = (
+            final is not None and final.data_ready and final.conflict is None
+            and final.loaded_slot == -1 and detected is False
+        )
+        if empty:
+            box.forget_released_path()
+            self._clear_active_spool(source)
+        clear, pulled, problem = pull or (None, 0.0, None)
+        if pull is None and source != box.external_slot:
+            if not box.drivers_ready:
+                problem = "The CFS isn't responding."
+            elif box.path_conflict is not None:
+                problem = box.path_conflict[1]
+        seen = {True: "sees filament", False: "clear", None: "unknown"}
+        self._info(
+            gcmd,
+            "Release details: extruder back %.0f mm, CFS back %.0f mm, "
+            "printhead sensor %s, CFS hub %s.%s"
+            % (
+                backed, followed + pulled, seen[detected],
+                seen[None if clear is None else not clear],
+                " The last cut didn't finish." if cut_unfinished else "",
+            ),
+        )
+        by_hand = bool(detected and clear is False)
+        return self._release_report(
+            source, clear, problem, detected, empty, cut_unfinished
+        ), by_hand
+
+    def _release_state(self):
+        """The live CFS state, or None if it can't be read.
+
+        A new fault or a lost CFS during the read does not end a release.
+        """
+        box = self.box
+        for _attempt in range(2):
+            self._check_abort(None)
+            if not box.drivers_ready:
+                break
+            try:
+                with box._operation():  # Keeps the background poll away.
+                    return box.read_live_state(strict=False)
+            except box_protocol.BoxError as exc:
+                logging.warning("box: release state read: %s", exc)
+        return None
+
+    def _release_back_out(self, source, held):
+        """Turn the extruder back until the printhead sensor clears.
+
+        With held, the CFS may still grip the other end: it takes up each
+        step, and the extruder stops once the filament no longer follows.
+        Returns the mm turned back and the mm the CFS took up.
+        """
+        box = self.box
+        backed = followed = slip = 0.0
+        # The buffer may hold slack from before.
+        follows = (held and box.is_physical_slot(source)
+                   and box.release_slack(source)[1])
+        while (backed < RELEASE_BACK_MM
+               and (not held or slip + RELEASE_STEP_MM <= RELEASE_SLIP_MM)
+               and box.get_filament_sensor_state()[0] is not False):
+            self._relative_extrude(
+                "box_release", -RELEASE_STEP_MM, RELEASE_SPEED,
+                needs_cfs=False,
+            )
+            backed += RELEASE_STEP_MM
+            self.op_progress(backed)
+            moved = 0.0
+            if follows:
+                moved, follows = box.release_slack(source)
+                followed += moved
+            slip = max(0.0, slip + RELEASE_STEP_MM - moved)
+        return backed, followed
+
+    def _release_report(
+        self, source, clear, problem, detected, empty, cut_unfinished
+    ):
+        """One line on what the sensors show, then at most three steps."""
+        again = "Load again once the sensors are clear."
+        if empty:
+            found = "The filament sensors are clear."
+            steps = [
+                "The last cut didn't finish. Check the tube for a piece."
+                if cut_unfinished
+                else "If filament broke, check the tube for a piece.",
+                "Load again.",
+            ]
+            return self._numbered(found, steps)
+        if problem:
+            found = " ".join(problem.split())
+        elif detected:
+            found = "The printhead sensor still sees filament."
+        elif detected is None:
+            found = "The printhead sensor can't be read."
+        elif clear is False:
+            found = "The CFS still sees filament."
+        else:
+            found = "The printhead sensor is clear."
+        if detected is False:
+            pull = "Check the CFS and the tube for a jam."
+            if clear is False and not cut_unfinished:
+                # Unload needs no heat and no cut from here.
+                return self._numbered(
+                    found, ["Try Unload again.", pull, again])
+        else:
+            pull = "While it is hot, pull the filament out at the printhead."
+        if cut_unfinished:
+            pull += " The last cut didn't finish, so it may be broken."
+        steps = [pull, again]
+        if detected is not False and clear is False:
+            # The CFS grips its end, so it cannot be pulled out by hand there.
+            steps.insert(1, "Then use Unload. The CFS pulls the rest back.")
+        return self._numbered(found, steps)
+
+    @staticmethod
+    def _numbered(found, steps):
+        return "\n".join(
+            [found] + ["%d. %s" % step for step in enumerate(steps, 1)]
+        )
 
     def runout(self, gcmd):
         fault_generation = self.box.fault_generation
@@ -1919,6 +2141,9 @@ class BoxChangeEngine:
         self._remember_hotend_filament(source)
         sensor_clear = live.filament_detected is False
         can_cut = not sensor_clear and self._cutter_ready()
+        if can_cut and request.retracted_source != source:
+            # A retry of this change has not moved the filament since.
+            self.box.require_finished_cut()
         # The unload itself turns it back on once the path is clear.
         with self.box.printhead_sensor_off(after="leave"):
             if not sensor_clear and (
@@ -2049,6 +2274,8 @@ class BoxChangeEngine:
         """Retract, cut, and back the filament out of the extruder gears."""
         self._remember_hotend_filament(source)
         can_cut = self._cutter_ready()
+        if can_cut and (request is None or request.retracted_source != source):
+            self.box.require_finished_cut()
         # A retry may start from a nozzle the pause cooled; the pull below
         # is an extruder move too.
         self._start_heat_home_and_wait(
@@ -2369,6 +2596,8 @@ class BoxChangeEngine:
                     "RESTORE_GCODE_STATE NAME=box_filament_prepare MOVE=0"
                 )
         self.purge_retract_pending = purge > 0.0 or prime > 0.0
+        # The spot an unfinished cut hit has moved on toward the nozzle.
+        self.box.cut_unfinished = False
         self.box.set_hotend_filament(target, self._effective_temp(target))
         if target == self.box.external_slot:
             self.external_confirmed = True
@@ -3008,11 +3237,11 @@ class BoxChangeEngine:
             )
         self._check_abort(fault_generation)
 
-    def _relative_extrude(self, name, distance, speed):
+    def _relative_extrude(self, name, distance, speed, needs_cfs=True):
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % name)
         try:
             self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
-            generation = self.box.fault_generation
+            generation = self.box.fault_generation if needs_cfs else None
             service_extrude(
                 self.printer, self.gcode, distance, speed,
                 lambda: self._check_abort(generation))

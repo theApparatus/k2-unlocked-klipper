@@ -13,6 +13,27 @@ from extras.serial_485 import build_485_frame
 
 
 class CFSProtocolTests(unittest.TestCase):
+    def test_only_valid_short_normal_status_reports_missing_lane_mask(self):
+        def frame(status, payload):
+            return build_485_frame(1, protocol.CMD_BOX_STATE, bytes(payload),
+                                   header_byte=status)
+
+        short = frame(0, [27, 42, 0, 0])
+        with self.assertRaises(protocol.UnsupportedBoxStatus):
+            protocol.decode_box_state(short, 1)
+        event = frame(protocol.STATUS_SLOT_EVENT, [0, 1, 2, 3])
+        reply = protocol.decode_box_state(event, 1)
+        self.assertEqual(reply.slot_events, (0, 1, 2, 3))
+        self.assertIsNone(reply.downstream_mask)
+        for invalid in (short[:-1] + bytes([short[-1] ^ 1]),
+                        frame(0, [27, 42, 0]),
+                        frame(protocol.STATUS_SLOT_EVENT, [27, 42, 0, 0]),
+                        frame(protocol.STATUS_RUNOUT, [27, 42, 0, 2])):
+            with self.assertRaises(protocol.ProtocolError) as ctx:
+                protocol.decode_box_state(invalid, 1)
+            self.assertNotIsInstance(ctx.exception,
+                                     protocol.UnsupportedBoxStatus)
+
     def test_load_stages_reject_wrong_payload_shapes(self):
         for stage in protocol.LOAD_STAGE_STATUSES:
             valid = protocol.LOAD_STAGE_PAYLOAD_LENGTHS[stage][0]
@@ -44,6 +65,15 @@ class CFSProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             driver.load_stage(2, 3)
         self.assertEqual(transport.cmd_send_data_with_response.call_count, 1)
+
+    def test_stuck_filament_messages_ask_to_check_the_tip_and_the_cutter(self):
+        self.assertIn(
+            "Also check the filament's tip",
+            protocol.status_detail(protocol.STATUS_ODOMETER_STALLED))
+        for status in (protocol.STATUS_UNLOAD_HUB_PE_TIMEOUT,
+                       protocol.STATUS_UNLOAD_ODOMETER_TIMEOUT):
+            self.assertIn(
+                "Also check the cutter", protocol.status_detail(status))
 
     def test_nonfinite_odometer_is_not_motion_evidence(self):
         for value in (float('nan'), float('inf')):

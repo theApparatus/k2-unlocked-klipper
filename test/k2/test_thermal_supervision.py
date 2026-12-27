@@ -52,6 +52,23 @@ class FanFeedbackTests(unittest.TestCase):
         self.assertIn('stalled', self.printer.shutdown)
         self.printer.gcode.run_script_from_command.assert_not_called()
 
+    def test_status_names_a_stalled_fan_only_once_confirmed(self):
+        fan = 'heater_fan chamber_heater_fan'
+        feedback = self.feedback
+        feedback._poll(100.)
+        self.assertEqual(feedback.get_status(100.), {fan: 0, 'stalled': []})
+        feedback._poll(120.)
+        self.assertIsNotNone(self.printer.shutdown)
+        self.assertEqual(feedback.get_status(120.)['stalled'], [fan])
+        self.printer.shutdown = None
+        self.fan.get_status.return_value['rpm'] = 1000.
+        feedback._poll(121.)
+        self.assertEqual(feedback.get_status(121.),
+                         {fan: 1000., 'stalled': []})
+        request = mock.Mock()
+        feedback._handle_webhook(request)
+        request.send.assert_called_once_with({fan: 1000.})
+
     def test_recovery_resets_confirmation_time(self):
         feedback = self.feedback
         feedback._poll(100.)

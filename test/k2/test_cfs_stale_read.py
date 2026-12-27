@@ -322,45 +322,26 @@ class OvertakenReadTests(unittest.TestCase):
         self.assertTrue(self.box.read_live_state().data_ready)
         self.assertEqual(self.attempts, 2)
 
-    def test_reconnect_during_read_and_new_read_during_initialization(self):
-        main = greenlet.getcurrent()
-        reconnect = greenlet.greenlet(self.box._box_reconnected)
+    def test_reconnect_during_read_defers_initialization(self):
         old = self.box._connection_generation
         old_fault = self.box.fault_generation
         sensor = self.box.get_filament_sensor_state
-        self.box._initialize_box_rfid = mock.Mock(
-            side_effect=lambda *args: main.switch())
-        self.box._refresh_rfid_remaining = mock.Mock()
+        self.box._initialize_box_rfid = mock.Mock()
 
         def readdress():
             self.on_request = lambda _command: None
-            reconnect.switch(1)
+            self.box._box_reconnected(1)
 
         self.during_reads(readdress)
         with self.assertRaises(box.StaleBoxRead):
             self.box.read_live_state()
-        self.assertFalse(reconnect.dead)
         self.assertEqual(self.attempts, 1)
-        try:
-            self.assertFalse(self.box.drivers_ready)
-            self.assertFalse(self.box.snapshot.data_ready)
-            self.assertEqual(self.box._connection_generation, old + 1)
-            self.assertEqual(self.box.fault_generation, old_fault + 1)
-            for strict in (True, False):
-                with self.assertRaises(box.StaleBoxRead):
-                    self.box.read_live_state(strict=strict)
-            with self.assertRaisesRegex(box.BoxError, 'not ready'):
-                self.box.check_operation_abort(old_fault)
-            # No second initialization may enter the existing readiness gate.
-            self.box._box_reconnected(1)
-            self.assertEqual(self.box._connection_generation, old + 1)
-            self.assertGreater(self.box._poll(20.), 20.)
-        finally:
-            reconnect.switch()
-        self.assertTrue(reconnect.dead)
-        self.assertTrue(self.box.drivers_ready)
         self.assertFalse(self.box.snapshot.data_ready)
-        self.box._initialize_box_rfid.assert_called_once()
+        self.assertIn(1, self.box._pending_reader_policy)
+        # Reader setup waits for a verified status; nothing ran yet.
+        self.box._initialize_box_rfid.assert_not_called()
+        self.assertEqual(self.box._connection_generation, old + 1)
+        self.assertEqual(self.box.fault_generation, old_fault + 1)
         with self.assertRaisesRegex(box.BoxError, 'reconnected'):
             self.box.check_operation_abort(old_fault)
         self.on_request = lambda _command: None
@@ -380,25 +361,24 @@ class OvertakenReadTests(unittest.TestCase):
         self.assertEqual(self.box._connection_generation, old + 1)
         self.assertFalse(self.box.snapshot.data_ready)
 
-    def test_disconnect_or_shutdown_during_reconnect_never_restores_ready(self):
-        for shutdown in (False, True):
-            with self.subTest(shutdown=shutdown):
-                self.setUp()
+    def test_disconnect_during_deferred_setup_never_restores_ready(self):
+        self.box._box_reconnected(1)
+        self.box.drivers = {1: mock.Mock(reader_ready=True)}
+        self.box._initialize_box_rfid = mock.Mock(
+            side_effect=lambda *_args: self.box._invalidate_transport())
+        self.box._refresh_rfid_remaining = mock.Mock()
+        self.box._apply_pending_reader_policy()
+        self.box._initialize_box_rfid.assert_called_once()
+        self.assertFalse(self.box.drivers_ready)
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.box._refresh_rfid_remaining.assert_not_called()
 
-                def interrupt(*args):
-                    self.assertFalse(self.box.drivers_ready)
-                    if shutdown:
-                        self.printer.invoke_shutdown("test")
-                    else:
-                        self.box._invalidate_transport()
-
-                self.box._initialize_box_rfid = mock.Mock(
-                    side_effect=interrupt)
-                self.box._refresh_rfid_remaining = mock.Mock()
-                self.box._box_reconnected(1)
-                self.assertFalse(self.box.drivers_ready)
-                self.assertFalse(self.box.snapshot.data_ready)
-                self.box._refresh_rfid_remaining.assert_not_called()
+    def test_reconnect_after_shutdown_changes_nothing(self):
+        self.printer.invoke_shutdown("test")
+        old = self.box._connection_generation
+        self.box._box_reconnected(1)
+        self.assertEqual(self.box._connection_generation, old)
+        self.assertNotIn(1, self.box._pending_reader_policy)
 
     def test_rfid_init_error_leaves_status_recovery_available(self):
         self.box._initialize_box_rfid = mock.Mock(
@@ -445,7 +425,7 @@ class OvertakenReadTests(unittest.TestCase):
         self.box._reconnect_lost_boxes(20.)
         self.assertEqual(self.box._connection_generation, old_conn + 1)
         self.assertEqual(self.box.fault_generation, old_fault + 1)
-        self.box._initialize_box_rfid.assert_called_once()
+        self.assertIn(1, self.box._pending_reader_policy)
         with self.assertRaisesRegex(box.BoxError, 'reconnected'):
             self.box.check_operation_abort(old_fault)
 

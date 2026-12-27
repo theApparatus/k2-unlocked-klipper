@@ -39,6 +39,27 @@ class FastMoveParserTest(unittest.TestCase):
         dispatch.printer.send_event.assert_called_once_with(
             'gcode:command_error')
 
+    def test_unexpected_error_explains_itself_and_still_shuts_down(self):
+        dispatch = gcode.GCodeDispatch.__new__(gcode.GCodeDispatch)
+        dispatch.gcode_handlers = {'G28': mock.Mock(side_effect=ValueError)}
+        dispatch.cmd_default = mock.Mock()
+        dispatch.is_fileinput = False
+        dispatch.output_callbacks = []
+        dispatch.respond_raw = mock.Mock()
+        dispatch.printer = mock.Mock()
+        with self.assertLogs(level='ERROR'), self.assertRaises(ValueError):
+            dispatch._process_commands(['G28'], need_ack=False)
+        dispatch.printer.invoke_shutdown.assert_called_once()
+        message, = dispatch.printer.invoke_shutdown.call_args[0]
+        for text in ('command "G28" failed', 'looks like a software bug',
+                     'not something you did', 'Save klippy.log',
+                     'restart the firmware',
+                     'Internal error on command:"G28"'):
+            self.assertIn(text, message)
+        # The console line that other programs may look for is unchanged.
+        dispatch.respond_raw.assert_called_once_with(
+            '!! Internal error on command:"G28"')
+
     def test_plain_moves_match_general_parser(self):
         for line in ('G1', 'G1 X1', 'G0 X-1.5 Y+2 E.5 F1200',
                      'G1  X1   X2', 'G1 X1 ; comment'):

@@ -157,6 +157,24 @@ Cleanup also attempts to stop active Z alignment and recheck motor faults.
 Repeated abort requests report the same result instead of starting a second
 cleanup operation.
 
+### Position fault while homing X or Y
+
+If an X or Y motor reports only `excessive position tracking error` (code
+256) while homing X or Y, the abort releases the motors and clears the fault.
+Klipper then announces a retry and repeats the whole sequence once, starting
+with the bed clearance. It does not retry when:
+
+- any kinematic motor still reports a fault or cannot be read back
+- the fault includes any other motor or driver error
+- the print was cancelled, or homing was stopped by request or by debris
+- Z homing had started, or the sequence cannot lower the bed first
+- the first attempt was already a retry
+
+A missing trigger at the end of travel is never retried. The motors moved as
+told, so something gave way or is in the path, such as an
+accessory on the printhead touching the door.
+Position faults outside homing still shut the printer down.
+
 The optional `[force_stop_homing]` extension exposes a `force_stop_homing`
 Klipper webhook for shared API clients. An accepted request with
 `cleanup_pending: true` is not a completed stop; clients can inspect homing
